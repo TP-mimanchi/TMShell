@@ -1,10 +1,40 @@
-# TMShell
-<p align="center">
-  <img src="./docs/icon.png" alt="霓虹终端猫图标" width="128">
-</p>
-TMShell 是一款轻量级、高性能的跨平台桌面端 SSH / SFTP / 本地终端客户端，基于 Go + Wails v2 + React + TypeScript + xterm.js 构建，优先适配 macOS 原生暗色毛玻璃视觉体验，同时完整兼容 Windows。
+<div align="center">
 
-![alt text](/docs/image.png)
+<img src="build/appicon.png" width="112" height="112" alt="TMShell Logo" />
+
+# TMShell
+
+**极简 · 极速 · 原生毛玻璃质感的跨平台 SSH / 双栏 SFTP / 本地终端客户端**
+
+*Lightweight cross-platform SSH, dual-pane SFTP & local terminal client built with Go + Wails v2 + React*
+
+<p>
+  <a href="https://github.com/TP-mimanchi/TMShell/releases">
+    <img src="https://img.shields.io/github/v/release/TP-mimanchi/TMShell?style=flat-square&color=111115&labelColor=27272a&label=Release" alt="Release" />
+  </a>
+  <a href="https://github.com/TP-mimanchi/TMShell/stargazers">
+    <img src="https://img.shields.io/github/stars/TP-mimanchi/TMShell?style=flat-square&color=111115&labelColor=27272a&label=Stars" alt="Stars" />
+  </a>
+  <a href="https://github.com/TP-mimanchi/TMShell/releases">
+    <img src="https://img.shields.io/github/downloads/TP-mimanchi/TMShell/total?style=flat-square&color=111115&labelColor=27272a&label=Downloads" alt="Downloads" />
+  </a>
+  <img src="https://img.shields.io/badge/macOS-Universal_(M%20%26%20Intel)-111115?style=flat-square&logo=apple&logoColor=white" alt="macOS Universal" />
+  <img src="https://img.shields.io/badge/Windows-x64-111115?style=flat-square&logo=windows11&logoColor=white" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Go-1.26+-111115?style=flat-square&logo=go&logoColor=00ADD8" alt="Go 1.26+" />
+  <img src="https://img.shields.io/badge/Wails-v2-111115?style=flat-square&labelColor=27272a" alt="Wails v2" />
+  <img src="https://img.shields.io/badge/License-MIT-111115?style=flat-square&labelColor=27272a" alt="License MIT" />
+</p>
+
+<p>
+  <a href="#-一核心特性">核心特性</a> &nbsp;·&nbsp;
+  <a href="#-二安装与使用步骤">安装与使用</a> &nbsp;·&nbsp;
+  <a href="#-三技术架构">技术架构</a> &nbsp;·&nbsp;
+  <a href="#️-四本地开发与构建">本地开发</a> &nbsp;·&nbsp;
+  <a href="#-五安全与数据存储">安全存储</a> &nbsp;·&nbsp;
+  <a href="https://github.com/TP-mimanchi/TMShell/releases"><b>立即下载</b></a>
+</p>
+
+</div>
 
 ---
 
@@ -21,177 +51,133 @@ TMShell 是一款轻量级、高性能的跨平台桌面端 SSH / SFTP / 本地�
 
 ---
 
-## 二、安装与使用步骤
+## 🚀 二、安装与使用步骤
 
 ### 1. 下载与安装
 
-前往 [GitHub Releases 页面](https://github.com/TP-mimanchi/TMShell/releases) 下载对应系统的最新版本安装包：
+前往 [**GitHub Releases 页面**](https://github.com/TP-mimanchi/TMShell/releases) 下载对应平台安装包：
 
-#### macOS（Apple Silicon M 系列 & Intel 通用）
-1. 下载 `TMShell-v*-macOS-universal.dmg`。
-2. 双击打开 `.dmg` 镜像，将 **`TMShell.app`** 拖入右侧 **`Applications`（应用程序）** 文件夹。
-3. **首次打开放行**：由于开源免费版本未购买 Apple Developer 签名证书，若首次双击提示「无法验证开发者」或「已损坏，无法打开」，打开系统「终端」执行一次以下命令即可正常启动：
-   ```bash
-   xattr -cr /Applications/TMShell.app
-   ```
+| 平台 | 架构支持 | 安装包 | 安装方式 |
+| :--- | :--- | :--- | :--- |
+| **macOS** | Apple Silicon (M 系列) & Intel 通用 | `TMShell-v*-macOS-universal.dmg` | 双击镜像，将 `TMShell.app` 拖入 `Applications` 即可 |
+| **Windows** | Windows 10 / 11 (x64) | `TMShell-v*-Windows-amd64.zip` | 解压后双击 `TMShell.exe` 运行（依赖系统 WebView2） |
 
-#### Windows（x64）
-1. 下载 `TMShell-v*-Windows-amd64.zip`（需系统内置或已安装 Microsoft Edge WebView2 Runtime）。
-2. 解压压缩包到任意目录，双击 **`TMShell.exe`** 即可直接运行。
+> [!TIP]
+> **macOS 首次打开提示处理**：本免费开源版本未购买 Apple Developer 签名证书。若首次打开提示「无法验证开发者」或「已损坏，无法打开」，拖入「应用程序」后在系统终端执行一次以下命令即可正常启动：
+> ```bash
+> xattr -cr /Applications/TMShell.app
+> ```
 
----
+### 2. 快速上手
 
-### 2. 添加或导入 SSH 主机
-1. 启动 TMShell 后默认进入 **主机** 页面。
-2. **手动添加**：点击工具栏 **`+ 新建 SSH`**，填写名称、IP/域名、端口、用户名以及密码或私钥路径后保存。
-3. **批量导入**：点击 **`导入`**，软件会自动扫描本机 `~/.ssh/config`，勾选需要的主机与目标分组即可一键导入。
-4. **分组与筛选**：可在左侧点击 **`+`** 新建分组，或点击右上角 7 色圆点按颜色标签快速筛选主机。
-
----
-
-### 3. 连接 SSH 与本地终端
-1. **打开 SSH 终端**：在主机列表中**双击任意主机**（或悬停点击「连接」），即可新建会话标签页进入终端；点击工具栏 **`本地终端`** 或顶部标签栏右侧 **`+`** 可随时开启本机终端。
-2. **查看监控与快捷美化**：连接成功后，终端顶部栏会实时显示服务器 **磁盘 / 内存 / CPU** 状态；点击顶栏右侧的 **✨ 图标** 与 **🎨 调色板** 可实时切换提示符首位图标、终端主题与毛玻璃透明度。
-3. **终端内 SFTP 侧边栏**：点击终端右上角 **`SFTP`** 按钮即可展开当前服务器的右侧文件面板，并自动跟随终端 `cd` 切换目录。
-4. **常用快捷键**：`Cmd+F`（Windows 为 `Ctrl+F`）可在终端内检索输出；在「设置」开启右键粘贴后，右键可直接安全粘贴剪贴板内容。
-
----
-
-### 4. 双栏 SFTP 文件互传与管理
-1. 点击窗口左上角 **四矩形导航图标**，在弹出的毛玻璃菜单中选择 **`SFTP`**。
-2. 在**左侧卡片**和**右侧卡片**中分别选择目标服务器（单击选中后点「连接 SFTP」，或直接双击服务器行快速连接）。
-3. **双服务器互传**：
-   - **拖拽传输**：直接按住一侧的任意文件或文件夹，拖放到对侧卡片的空白区（传至当前目录）或对侧某个文件夹行上（传至该子目录）。
-   - **右键传输**：右键点击任意文件或文件夹，选择「传输到右侧服务器 / 传输到左侧服务器」，或点击悬停行右侧的箭头图标。
-4. **上传 / 新建 / 删除 / 取消**：
-   - 点击卡片工具栏的 **新建文件 / 新建文件夹 / 上传（文件或文件夹）** 按钮，或在列表任意处右键呼出操作菜单。
-   - 传输过程中卡片底部会显示实时速度与百分比进度条，点击右上角 **`×`** 可立即取消传输并自动清理未完成的残留文件。
+1. **添加或导入主机**
+   - 在 **主机** 页面点击 **`+ 新建 SSH`** 填写服务器信息（支持密码与私钥认证），或点击 **`导入`** 自动扫描并批量导入 `~/.ssh/config`。
+   - 可在左侧创建自定义分组，或点击右上角 7 色圆点按颜色标签筛选主机。
+2. **连接 SSH 与本地终端**
+   - **双击主机** 立即打开 SSH 会话标签页；点击 **`本地终端`** 或标签栏右侧 **`+`** 开启本机终端。
+   - 顶栏实时展示 **磁盘 / 内存 / CPU** 监控；点击右上角 **✨ / 🎨** 图标可随时切换提示符首位图标、终端配色与毛玻璃透明度；按 `Cmd/Ctrl + F` 可在终端内检索输出。
+3. **双栏 SFTP 服务器互传**
+   - 点击窗口左上角 **四矩形导航图标 → `SFTP`**，在左右两张卡片分别连接服务器。
+   - **拖拽互传**：直接按住一侧文件或文件夹拖入对侧卡片（拖到空白区传至当前目录，拖到对侧文件夹行上则直接传至该子目录）。
+   - **右键互传与管理**：右键菜单支持「传输到左侧/右侧服务器」、新建文件/文件夹、复制路径/名称、重命名、删除；传输中点击底部进度卡片右上角 **`×`** 可随时取消并自动清理残留文件。
+4. **终端内 SFTP 侧边栏**
+   - 在 SSH 终端右上角点击 **`SFTP`** 一键展开侧边栏（复用当前连接 + OSC 7 自动跟随 `cd` 路径）。
+5. **个性化设置**
+   - 点击左上角 **四矩形导航图标 → `设置`**，可配置终端外观、提示符样式、SSH 保活、指纹策略与 SFTP 冲突处理，**所有修改自动保存并即时生效**。
 
 ---
 
-### 5. 个性化设置
-1. 点击左上角 **四矩形导航图标 → 设置**，可按「终端外观 / Shell 与 SSH / 文件传输 (SFTP) / 数据与安全」四类自定义全部选项。
-2. 所有设置项更改后会**自动保存并实时同步生效**，无需手动点击保存按钮。
+## 🧱 三、技术架构
 
----
+<p>
+  <img src="https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go" />
+  <img src="https://img.shields.io/badge/Wails_v2-DF0000?style=flat-square&logo=go&logoColor=white" alt="Wails" />
+  <img src="https://img.shields.io/badge/React_18-20232A?style=flat-square&logo=react&logoColor=61DAFB" alt="React" />
+  <img src="https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/Tailwind_CSS-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white" alt="Tailwind CSS" />
+  <img src="https://img.shields.io/badge/Vite-646CFF?style=flat-square&logo=vite&logoColor=white" alt="Vite" />
+  <img src="https://img.shields.io/badge/xterm.js-000000?style=flat-square&logo=gnubash&logoColor=white" alt="xterm.js" />
+</p>
 
-## 技术栈
+| 层级 | 核心技术 | 说明 |
+| :--- | :--- | :--- |
+| **桌面容器** | Wails v2 | 原生 macOS WKWebView（透明标题栏 + 毛玻璃）/ Windows WebView2，产物体积轻至 ~11 MB |
+| **SSH / SFTP** | `golang.org/x/crypto/ssh` · `pkg/sftp` | 纯 Go 高并发流式传输，双服务器内存直传不落地临时文件 |
+| **本地终端** | `creack/pty` · `conpty` | 通过 Go build tags 实现 macOS/Linux 与 Windows 原生 PTY |
+| **前端界面** | React 18 · TypeScript · Tailwind · xterm.js | Canvas 2D 粒子沙湮灭动效、OSC 7 / OSC 777 扩展与自适应毛玻璃主题 |
 
-| 模块 | 技术 / 开源库 | 说明 |
-| --- | --- | --- |
-| 桌面框架 | [Wails v2](https://github.com/wailsapp/wails) | 原生 macOS WKWebView（支持毛玻璃与透明标题栏）/ Windows WebView2，产物体积小（~9 MB） |
-| 后端语言 | Go 1.26+ | 单一原生二进制，goroutine 高并发流式传输 |
-| SSH2 协议 | `golang.org/x/crypto/ssh` | Go 官方纯 Go SSH2 客户端实现 |
-| SFTP 协议 | [pkg/sftp](https://github.com/pkg/sftp) | 纯 Go SFTP 客户端实现 |
-| 本地 PTY | [creack/pty](https://github.com/creack/pty) / [conpty](https://github.com/UserExistsError/conpty) | 通过 Go build tags 实现 macOS/Linux 与 Windows 跨平台本地终端 |
-| 前端界面 | React 18 + TypeScript + Vite + Tailwind CSS | 暗色 macOS 风格 UI |
-| 终端渲染 | [@xterm/xterm](https://github.com/xtermjs/xterm.js) | 搭配 `addon-fit`、`addon-search`、`addon-web-links` |
-
----
-
-## 项目结构
+<details>
+<summary><b>📁 查看项目目录结构</b></summary>
 
 ```text
 TMShell/
-├── main.go                      # Wails 应用入口（macOS 毛玻璃/标题栏、Windows 主题配置）
-├── app.go                       # Wails 前后端绑定接口（主机/分组/SSH/SFTP/PTY/设置）
-├── wails.json                   # Wails 构建配置
-├── go.mod / go.sum
+├── main.go                          # Wails 应用入口（macOS 毛玻璃/标题栏、Windows Acrylic）
+├── app.go                           # Go <-> Frontend RPC 绑定接口
+├── dock_icon_darwin.go / _other.go  # macOS 开发/正式模式程序坞图标运行时注入
+├── scripts/package-dmg.sh           # macOS Universal .dmg 一键打包与 plutil/iconutil 校验脚本
+├── .github/workflows/release.yml    # GitHub Actions 双端自动构建与 Release 发布工作流
 ├── internal/
-│   ├── model/                   # 数据模型（HostGroup, HostConfig, AppSettings, SFTPFileInfo）
-│   ├── store/                   # 本地 JSON 存储 + AES-256-GCM 凭据加密（含单元测试）
-│   ├── sshclient/               # SSH 会话管理、TOFU 指纹校验、KeepAlive 心跳
-│   ├── sftpclient/              # SFTP 会话管理与文件传输进度回调
-│   ├── localpty/                # 跨平台本地终端（pty_unix.go + pty_windows.go）
-│   └── importer/                # ~/.ssh/config 解析器（含单元测试）
-└── frontend/                    # React + TypeScript + xterm.js 前端工程
-    └── src/
-        ├── App.tsx              # 主框架与多标签会话管理
-        ├── api.ts               # Wails RPC 与事件监听封装
-        ├── types.ts             # 类型定义与内置终端配色主题
-        └── components/          # Sidebar, HostsView, HostModal, ImportModal, TerminalView, SftpPanel, SftpPage, SettingsView
+│   ├── model/                       # 数据模型与默认配置
+│   ├── store/                       # 本地 JSON 存储 + AES-256-GCM 加密与 IPC 脱敏
+│   ├── sshclient/                   # SSH2 会话管理、TOFU/Strict 指纹校验、KeepAlive
+│   ├── sftpclient/                  # SFTP 文件操作、双端流式直传与实时取消
+│   ├── localpty/                    # 跨平台本地 PTY（pty_unix.go / pty_windows.go）
+│   ├── metrics/                     # Linux / macOS / Windows 磁盘、内存、CPU 指标采集
+│   ├── shellstyle/                  # 极客提示符、人眼友好文件配色与 OSC 7/777 注入
+│   └── importer/                    # ~/.ssh/config 解析器
+└── frontend/                        # React + TypeScript + Vite + xterm.js 前端工程
 ```
+
+</details>
 
 ---
 
-## 快速开始
+## 🛠️ 四、本地开发与构建
 
 ### 环境依赖
-- **Go** `1.26+`
-- **Node.js** `20+` 与 **pnpm**
-- **Wails CLI v2**：
-  ```bash
-  go install github.com/wailsapp/wails/v2/cmd/wails@latest
-  ```
+- **Go** `1.26+` · **Node.js** `20+` · **pnpm** `11+`
+- **Wails CLI v2**：`go install github.com/wailsapp/wails/v2/cmd/wails@latest`
 
-### 安装前端依赖
 ```bash
-cd frontend
-pnpm install
-```
+# 1. 安装前端依赖
+cd frontend && pnpm install && cd ..
 
-### 本地开发模式（热重载）
-```bash
+# 2. 启动本地热重载开发模式
 wails dev
+
+# 3. 运行全量 Go 竞态单元测试
+go test -race -v ./internal/...
 ```
 
-### 运行单元测试
+### 打包与自动发布
+
 ```bash
-go test -v ./internal/...
-```
-
----
-
-## 构建打包
-
-### macOS（Apple Silicon / Intel）
-```bash
-# 先构建前端产物
+# 构建前端
 cd frontend && pnpm run build && cd ..
 
-# 打包当前架构（darwin/arm64）
-wails build -s -skipbindings
+# 打包 macOS Universal 通用版并生成 .dmg 镜像
+wails build -platform darwin/universal -s -skipbindings -clean
+./scripts/package-dmg.sh build/bin/TMShell.app v1.0.0 macOS-universal
 
-# 或打包通用二进制（Apple Silicon + Intel）
-wails build -s -skipbindings -platform darwin/universal
-# 打包 macOS .dmg 安装包
-chmod +x scripts/package-dmg.sh
-./scripts/package-dmg.sh build/bin/TMShell.app v1.0.0 macOS-arm64
-```
-构建产物位于 `build/bin/TMShell.app` 与 `build/bin/TMShell-v1.0.0-macOS-arm64.dmg`。
-
-### 自动发布新版本（GitHub Actions）
-推送形如 `v*` 的标签即可自动触发 GitHub Actions 同时构建 macOS Universal `.dmg` 与 Windows `amd64` `.zip` 并发布到 GitHub Releases：
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
-
-### Windows（amd64）
-在 Windows 环境下（需安装 WebView2 Runtime）：
-```bash
-wails build -platform windows/amd64
-```
-在 macOS 上验证 Windows 交叉编译：
-```bash
-GOOS=windows GOARCH=amd64 go build -o TMShell.exe .
+# 推送 v* 标签自动触发 GitHub Actions 构建 macOS + Windows 并发布 Release
+git tag v1.0.1 && git push origin v1.0.1
 ```
 
 ---
 
-## 本地数据存储位置
+## 🔐 五、安全与数据存储
 
-应用配置、加密密钥与主机指纹文件均保存在系统标准配置目录下：
-- **macOS**：`~/Library/Application Support/TMShell/`
-- **Windows**：`%APPDATA%\TMShell\`
-
-目录内包含：
-- `data.json`：分组、主机配置（密码/私钥口令已 AES-256-GCM 加密）与偏好设置
-- `.key`：本地加密密钥（权限 `0600`）
-- `known_hosts`：SSH 主机指纹记录文件
+| 系统 | 本地配置目录 | 文件说明 |
+| :--- | :--- | :--- |
+| **macOS** | `~/Library/Application Support/TMShell/` | `data.json`：分组、主机配置（密码/口令已 AES-256-GCM 加密）与设置 |
+| **Windows** | `%APPDATA%\TMShell\` | `.key`：本地 256-bit 加密密钥（`0600`） · `known_hosts`：SSH 主机指纹 |
 
 ---
 
-## License
+<div align="center">
 
-MIT
+如果 **TMShell** 对你的日常开发与运维有帮助，欢迎点一颗 ⭐ **Star** 支持项目持续迭代！
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-27272a?style=flat-square)](https://github.com/TP-mimanchi/TMShell/blob/main/LICENSE)
+
+</div>
