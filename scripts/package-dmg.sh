@@ -19,6 +19,11 @@ trap 'rm -rf "$STAGING_DIR"' EXIT
 
 cp -R "$APP_PATH" "$STAGING_DIR/TMShell.app"
 
+# Validate Info.plist XML syntax so macOS Finder/LaunchServices can always parse the bundle icon
+if command -v plutil >/dev/null 2>&1; then
+  plutil -lint "$STAGING_DIR/TMShell.app/Contents/Info.plist"
+fi
+
 # Rebuild a full 10-size Apple-native iconfile.icns using sips + iconutil
 # (Wails v2's built-in icns generator omits 1x icon sizes, which can cause missing icons in Finder)
 if [ -f "$SRC_ICON" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
