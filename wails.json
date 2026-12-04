@@ -1,0 +1,19 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "TMShell",
+  "outputfilename": "TMShell",
+  "frontend:install": "pnpm install",
+  "frontend:build": "pnpm run build",
+  "frontend:dev:watcher": "pnpm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "author": {
+    "name": "TMShell"
+  },
+  "info": {
+    "companyName": "TMShell",
+    "productName": "TMShell",
+    "productVersion": "1.0.0",
+    "copyright": "Copyright © 2026 TMShell",
+    "comments": "Lightweight cross-platform SSH, SFTP & Local Terminal client"
+  }
+}

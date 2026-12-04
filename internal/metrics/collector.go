@@ -1,0 +1,294 @@
+package metrics
+
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+
+	"tmshell/internal/model"
+)
+
+type cpuSample struct {
+	total uint64
+	idle  uint64
+}
+
+// Collector tracks previous CPU samples per session so subsequent polls compute
+// exact CPU utilization without sleeping on the remote host.
+type Collector struct {
+	mu       sync.Mutex
+	prevCPUs map[string]cpuSample
+}
+
+func NewCollector() *Collector {
+	return &Collector{
+		prevCPUs: make(map[string]cpuSample),
+	}
+}
+
+func (c *Collector) Forget(sessionID string) {
+	c.mu.Lock()
+	delete(c.prevCPUs, sessionID)
+	c.mu.Unlock()
+}
+
+// RemoteProbeCommand returns a fast POSIX shell one-liner that collects
+// CPU, Memory, and root Disk stats in one shot on Linux or macOS.
+func (c *Collector) RemoteProbeCommand(sessionID string) string {
+	c.mu.Lock()
+	_, hasPrev := c.prevCPUs[sessionID]
+	c.mu.Unlock()
+
+	// On first Linux sample, do a quick 200ms two-point read so the very first
+	// UI update already shows an accurate real-time CPU%. Subsequent polls do
+	// a single instant read and diff against the cached sample in Go.
+	cpuStep := `head -n 1 /proc/stat`
+	if !hasPrev {
+		cpuStep = `head -n 1 /proc/stat; sleep 0.2; head -n 1 /proc/stat`
+	}
+
+	return fmt.Sprintf(`sh -c '
+if [ -r /proc/stat ] && [ -r /proc/meminfo ]; then
+  echo "__OS__linux"
+  echo "__CPU__"
+  %s
+  echo "__MEM__"
+  grep -E "^(MemTotal|MemFree|MemAvailable|Buffers|Cached):" /proc/meminfo
+  echo "__DISK__"
+  df -kP / 2>/dev/null | tail -n 1
+elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+  echo "__OS__darwin"
+  echo "__CPU__"
+  top -l 1 -n 0 2>/dev/null | grep -i "CPU usage" | head -n 1
+  echo "__MEM__"
+  sysctl -n hw.memsize 2>/dev/null
+  vm_stat 2>/dev/null
+  echo "__DISK__"
+  df -kP / 2>/dev/null | tail -n 1
+fi
+'`, cpuStep)
+}
+
+// Parse transforms the raw output from RemoteProbeCommand into ServerMetrics.
+func (c *Collector) Parse(sessionID, raw string) (model.ServerMetrics, error) {
+	var m model.ServerMetrics
+	m.DiskMount = "/"
+
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	osType := ""
+	section := ""
+	var cpuLines, memLines, diskLines []string
+
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "__OS__") {
+			osType = strings.TrimPrefix(t, "__OS__")
+			continue
+		}
+		switch t {
+		case "__CPU__":
+			section = "cpu"
+			continue
+		case "__MEM__":
+			section = "mem"
+			continue
+		case "__DISK__":
+			section = "disk"
+			continue
+		}
+		switch section {
+		case "cpu":
+			cpuLines = append(cpuLines, t)
+		case "mem":
+			memLines = append(memLines, t)
+		case "disk":
+			diskLines = append(diskLines, t)
+		}
+	}
+
+	if osType == "" {
+		return m, fmt.Errorf("unsupported remote host for metrics")
+	}
+
+	// Parse Disk (POSIX df -kP /)
+	if len(diskLines) > 0 {
+		fields := strings.Fields(diskLines[len(diskLines)-1])
+		// Filesystem 1024-blocks Used Available Capacity Mounted on
+		if len(fields) >= 6 {
+			totalKB, err1 := strconv.ParseFloat(fields[1], 64)
+			usedKB, err2 := strconv.ParseFloat(fields[2], 64)
+			if err1 == nil && err2 == nil && totalKB > 0 {
+				m.DiskTotalGB = round1(totalKB / (1024 * 1024))
+				m.DiskUsedGB = round1(usedKB / (1024 * 1024))
+				m.DiskPercent = clampPct(usedKB * 100 / totalKB)
+				m.DiskMount = fields[5]
+			}
+		}
+	}
+
+	if osType == "linux" {
+		// Parse Linux CPU
+		var samples []cpuSample
+		for _, cl := range cpuLines {
+			if s, ok := parseProcStatCPU(cl); ok {
+				samples = append(samples, s)
+			}
+		}
+		if len(samples) >= 2 {
+			m.CPUPercent = diffCPU(samples[0], samples[len(samples)-1])
+			c.mu.Lock()
+			c.prevCPUs[sessionID] = samples[len(samples)-1]
+			c.mu.Unlock()
+		} else if len(samples) == 1 {
+			cur := samples[0]
+			c.mu.Lock()
+			prev, ok := c.prevCPUs[sessionID]
+			c.prevCPUs[sessionID] = cur
+			c.mu.Unlock()
+			if ok {
+				m.CPUPercent = diffCPU(prev, cur)
+			}
+		}
+
+		// Parse Linux /proc/meminfo
+		memMap := make(map[string]float64)
+		for _, ml := range memLines {
+			parts := strings.Fields(ml)
+			if len(parts) >= 2 {
+				key := strings.TrimSuffix(parts[0], ":")
+				if val, err := strconv.ParseFloat(parts[1], 64); err == nil {
+					memMap[key] = val // kB
+				}
+			}
+		}
+		if totalKB := memMap["MemTotal"]; totalKB > 0 {
+			availKB, hasAvail := memMap["MemAvailable"]
+			if !hasAvail {
+				availKB = memMap["MemFree"] + memMap["Buffers"] + memMap["Cached"]
+			}
+			usedKB := totalKB - availKB
+			if usedKB < 0 {
+				usedKB = 0
+			}
+			m.MemTotalMB = round1(totalKB / 1024)
+			m.MemUsedMB = round1(usedKB / 1024)
+			m.MemPercent = clampPct(usedKB * 100 / totalKB)
+		}
+	} else if osType == "darwin" {
+		// Parse macOS `top -l 1` CPU usage: e.g. "CPU usage: 12.34% user, 5.67% sys, 81.99% idle"
+		for _, cl := range cpuLines {
+			lower := strings.ToLower(cl)
+			if idx := strings.Index(lower, "idle"); idx > 0 {
+				before := strings.TrimSpace(cl[:idx])
+				fields := strings.Fields(before)
+				if len(fields) > 0 {
+					numStr := strings.TrimSuffix(fields[len(fields)-1], "%")
+					if idlePct, err := strconv.ParseFloat(numStr, 64); err == nil {
+						m.CPUPercent = clampPct(100 - idlePct)
+					}
+				}
+			}
+		}
+
+		// Parse macOS hw.memsize + vm_stat
+		var totalBytes float64
+		var pageSize float64 = 16384
+		var active, wired, compressed float64
+		for i, ml := range memLines {
+			if i == 0 {
+				if v, err := strconv.ParseFloat(ml, 64); err == nil {
+					totalBytes = v
+				}
+				continue
+			}
+			if strings.Contains(ml, "page size of") {
+				for _, f := range strings.Fields(ml) {
+					if v, err := strconv.ParseFloat(f, 64); err == nil && v >= 4096 {
+						pageSize = v
+						break
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(ml, "Pages active:") {
+				active = parseVMStatVal(ml)
+			} else if strings.HasPrefix(ml, "Pages wired down:") {
+				wired = parseVMStatVal(ml)
+			} else if strings.HasPrefix(ml, "Pages occupied by compressor:") {
+				compressed = parseVMStatVal(ml)
+			}
+		}
+		if totalBytes > 0 {
+			usedBytes := (active + wired + compressed) * pageSize
+			if usedBytes > totalBytes {
+				usedBytes = totalBytes
+			}
+			m.MemTotalMB = round1(totalBytes / (1024 * 1024))
+			m.MemUsedMB = round1(usedBytes / (1024 * 1024))
+			m.MemPercent = clampPct(usedBytes * 100 / totalBytes)
+		}
+	}
+
+	return m, nil
+}
+
+func parseProcStatCPU(line string) (cpuSample, bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 5 || !strings.HasPrefix(fields[0], "cpu") {
+		return cpuSample{}, false
+	}
+	var total, idle uint64
+	for i := 1; i < len(fields); i++ {
+		v, err := strconv.ParseUint(fields[i], 10, 64)
+		if err != nil {
+			continue
+		}
+		total += v
+		// fields[4] = idle, fields[5] = iowait
+		if i == 4 || i == 5 {
+			idle += v
+		}
+	}
+	return cpuSample{total: total, idle: idle}, total > 0
+}
+
+func diffCPU(prev, cur cpuSample) float64 {
+	if cur.total <= prev.total {
+		return 0
+	}
+	dt := float64(cur.total - prev.total)
+	di := float64(0)
+	if cur.idle >= prev.idle {
+		di = float64(cur.idle - prev.idle)
+	}
+	return clampPct((dt - di) * 100 / dt)
+}
+
+func parseVMStatVal(line string) float64 {
+	parts := strings.Split(line, ":")
+	if len(parts) < 2 {
+		return 0
+	}
+	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(parts[1]), "."))
+	v, _ := strconv.ParseFloat(s, 64)
+	return v
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return round1(v)
+}
