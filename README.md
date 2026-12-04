@@ -1,10 +1,9 @@
 # TMShell
 <p align="center">
-  <img src="./霓虹终端猫图标.png" alt="霓虹终端猫图标" width="128">
+  <img src="./docs/icon.png" alt="霓虹终端猫图标" width="128">
 </p>
-**TMShell** 是一款轻量级、高性能的跨平台桌面端 SSH / SFTP / 本地终端客户端，基于 **Go + Wails v2 + React + TypeScript + xterm.js** 构建，**优先适配 macOS 原生暗色毛玻璃视觉体验，同时完整兼容 Windows**。
-
-![alt text](image.png)
+TMShell 是一款轻量级、高性能的跨平台桌面端 SSH / SFTP / 本地终端客户端，基于 Go + Wails v2 + React + TypeScript + xterm.js 构建，优先适配 macOS 原生暗色毛玻璃视觉体验，同时完整兼容 Windows。
+![alt text](/docs/image.png)
 
 ---
 
