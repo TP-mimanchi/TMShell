@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -39,10 +40,21 @@ func startPlatformPTY(sessionID string, cols, rows int, opts StartOptions, onOut
 	cptyOpts := []conpty.ConPtyOption{
 		conpty.ConPtyDimensions(cols, rows),
 	}
-	if dir := strings.TrimSpace(opts.StartDir); dir != "" {
-		if st, err := os.Stat(dir); err == nil && st.IsDir() {
-			cptyOpts = append(cptyOpts, conpty.ConPtyWorkDir(dir))
+	home, _ := os.UserHomeDir()
+	startDir := strings.TrimSpace(opts.StartDir)
+	if startDir != "" {
+		if (strings.HasPrefix(startDir, "~/") || strings.HasPrefix(startDir, `~\`)) && home != "" {
+			startDir = filepath.Join(home, startDir[2:])
+		} else if startDir == "~" && home != "" {
+			startDir = home
 		}
+		if st, err := os.Stat(startDir); err == nil && st.IsDir() {
+			cptyOpts = append(cptyOpts, conpty.ConPtyWorkDir(startDir))
+		} else if home != "" {
+			cptyOpts = append(cptyOpts, conpty.ConPtyWorkDir(home))
+		}
+	} else if home != "" {
+		cptyOpts = append(cptyOpts, conpty.ConPtyWorkDir(home))
 	}
 
 	cpty, err := conpty.Start(shell, cptyOpts...)

@@ -18,7 +18,21 @@ import (
 	"tmshell/internal/model"
 )
 
-const encPrefix = "enc:v1:"
+const (
+	encPrefix    = "enc:v1:"
+	MaskedSecret = "__TMSHELL_MASKED__"
+)
+
+func MaskHostSecrets(h model.HostConfig) model.HostConfig {
+	if h.Password != "" {
+		h.Password = MaskedSecret
+	}
+	if h.Passphrase != "" {
+		h.Passphrase = MaskedSecret
+	}
+	h.PrivateKeyContent = ""
+	return h
+}
 
 type persistedData struct {
 	Groups   []model.HostGroup  `json:"groups"`
@@ -370,6 +384,18 @@ func (s *Store) ListHosts() []model.HostConfig {
 	return out
 }
 
+// ListHostsSafe returns a copy of all hosts with secrets replaced by MaskedSecret
+// so plaintext passwords/passphrases never cross the IPC boundary to the WebView.
+func (s *Store) ListHostsSafe() []model.HostConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]model.HostConfig, len(s.data.Hosts))
+	for i, h := range s.data.Hosts {
+		out[i] = MaskHostSecrets(h)
+	}
+	return out
+}
+
 func (s *Store) GetHost(id string) (model.HostConfig, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -416,6 +442,12 @@ func (s *Store) SaveHost(h model.HostConfig) (model.HostConfig, error) {
 
 	now := time.Now().UnixMilli()
 	if h.ID == "" {
+		if h.Password == MaskedSecret {
+			h.Password = ""
+		}
+		if h.Passphrase == MaskedSecret {
+			h.Passphrase = ""
+		}
 		h.ID = newID("host")
 		h.CreatedAt = now
 		h.UpdatedAt = now
@@ -424,6 +456,15 @@ func (s *Store) SaveHost(h model.HostConfig) (model.HostConfig, error) {
 		found := false
 		for i := range s.data.Hosts {
 			if s.data.Hosts[i].ID == h.ID {
+				if h.Password == MaskedSecret {
+					h.Password = s.data.Hosts[i].Password
+				}
+				if h.Passphrase == MaskedSecret {
+					h.Passphrase = s.data.Hosts[i].Passphrase
+				}
+				if h.PrivateKeyContent == "" && s.data.Hosts[i].PrivateKeyContent != "" && h.PrivateKeyPath == s.data.Hosts[i].PrivateKeyPath {
+					h.PrivateKeyContent = s.data.Hosts[i].PrivateKeyContent
+				}
 				h.CreatedAt = s.data.Hosts[i].CreatedAt
 				h.LastConnectedAt = s.data.Hosts[i].LastConnectedAt
 				h.UpdatedAt = now
@@ -433,6 +474,12 @@ func (s *Store) SaveHost(h model.HostConfig) (model.HostConfig, error) {
 			}
 		}
 		if !found {
+			if h.Password == MaskedSecret {
+				h.Password = ""
+			}
+			if h.Passphrase == MaskedSecret {
+				h.Passphrase = ""
+			}
 			h.CreatedAt = now
 			h.UpdatedAt = now
 			s.data.Hosts = append(s.data.Hosts, h)

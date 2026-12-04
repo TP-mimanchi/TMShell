@@ -8,6 +8,8 @@ export type ColorTag =
   | 'purple'
   | 'gray'
 
+export const MASKED_SECRET = '__TMSHELL_MASKED__'
+
 export interface HostGroup {
   id: string
   name: string
@@ -186,7 +188,6 @@ export interface TerminalTab {
   title: string
   subtitle: string
   hostId?: string
-  quickConfig?: HostConfig
   status: 'connecting' | 'connected' | 'disconnected' | 'error'
   errorMessage?: string
 }

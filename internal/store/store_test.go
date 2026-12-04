@@ -58,6 +58,23 @@ func TestStoreEncryptionAndCRUD(t *testing.T) {
 		t.Fatalf("expected decrypted password, got %q", loaded.Password)
 	}
 
+	// Verify ListHostsSafe masks plaintext password across IPC (P0-2 regression test)
+	safeHosts := s2.ListHostsSafe()
+	if len(safeHosts) != 1 || safeHosts[0].Password != MaskedSecret {
+		t.Fatalf("expected ListHostsSafe to mask password with %q, got %+v", MaskedSecret, safeHosts)
+	}
+
+	// Saving host with MaskedSecret must preserve the original encrypted password
+	maskedEdit := safeHosts[0]
+	maskedEdit.Name = "65-L20-Renamed"
+	if _, err := s2.SaveHost(maskedEdit); err != nil {
+		t.Fatalf("SaveHost with MaskedSecret failed: %v", err)
+	}
+	preserved, ok := s2.GetHost(h.ID)
+	if !ok || preserved.Password != "super-secret-password" || preserved.Name != "65-L20-Renamed" {
+		t.Fatalf("expected original password preserved after masked edit, got %+v", preserved)
+	}
+
 	// Deleting group should unassign host, not delete it
 	if err := s2.DeleteGroup(g.ID); err != nil {
 		t.Fatalf("DeleteGroup failed: %v", err)

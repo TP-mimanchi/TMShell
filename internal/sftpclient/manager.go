@@ -19,7 +19,10 @@ import (
 	"tmshell/internal/model"
 )
 
-var ErrTransferCancelled = errors.New("transfer cancelled")
+var (
+	ErrTransferCancelled = errors.New("transfer cancelled")
+	ErrTransferBusy      = errors.New("当前窗口已有正在进行的传输任务，请等待完成或先取消")
+)
 
 type ProgressCallback func(p model.TransferProgress)
 
@@ -55,10 +58,14 @@ func NewManager() *Manager {
 }
 
 // BeginTransfer registers a cancellable transfer context for the given sessionID.
-// Calling CancelTransfer(sessionID) cancels the returned context immediately.
-func (m *Manager) BeginTransfer(sessionID string) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(context.Background())
+// Returns ErrTransferBusy if a transfer is already active on the same sessionID.
+func (m *Manager) BeginTransfer(sessionID string) (context.Context, func(), error) {
 	m.transfersMu.Lock()
+	if _, exists := m.transfers[sessionID]; exists {
+		m.transfersMu.Unlock()
+		return nil, nil, ErrTransferBusy
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	m.transferSeq++
 	id := m.transferSeq
 	m.transfers[sessionID] = activeTransfer{id: id, cancel: cancel}
@@ -72,7 +79,7 @@ func (m *Manager) BeginTransfer(sessionID string) (context.Context, func()) {
 		}
 		m.transfersMu.Unlock()
 	}
-	return ctx, cleanup
+	return ctx, cleanup, nil
 }
 
 // CancelTransfer cancels any active upload/download/transfer associated with sessionID.
@@ -224,6 +231,9 @@ func (m *Manager) Rename(sessionID, oldPath, newPath string) error {
 	sc, err := m.get(sessionID)
 	if err != nil {
 		return err
+	}
+	if err := sc.PosixRename(oldPath, newPath); err == nil {
+		return nil
 	}
 	return sc.Rename(oldPath, newPath)
 }

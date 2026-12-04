@@ -1225,7 +1225,13 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
                   </div>
                   <div className="min-w-0 flex-1">
                     <h3 className="text-[14.5px] font-semibold text-white">
-                      确认删除{deleteModal.item.isDir ? '文件夹' : '文件'}？
+                      确认删除
+                      {deleteModal.item.isSymlink
+                        ? '软链接'
+                        : deleteModal.item.isDir
+                          ? '文件夹'
+                          : '文件'}
+                      ？
                     </h3>
                     <p className="mt-1 text-[12px] text-zinc-300 break-all">
                       确定要永久删除{' '}
@@ -1237,7 +1243,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
                     <p className="mt-1 text-[10.5px] text-zinc-500 font-mono break-all">
                       {deleteModal.item.path}
                     </p>
-                    {deleteModal.item.isDir && (
+                    {deleteModal.item.isDir && !deleteModal.item.isSymlink && (
                       <p className="mt-1.5 text-[11px] text-zinc-400">
                         该目录及子内容将被递归删除，无法恢复。
                       </p>

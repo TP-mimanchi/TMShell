@@ -71,6 +71,19 @@ fi
 '`, cpuStep)
 }
 
+// WindowsLocalProbeScript returns a non-interactive PowerShell script that
+// outputs CPU, Memory (KB), and System Drive Disk (Bytes) for Windows local terminals.
+func (c *Collector) WindowsLocalProbeScript() string {
+	return `$ErrorActionPreference='SilentlyContinue'; ` +
+		`Write-Output '__OS__windows'; ` +
+		`Write-Output '__CPU__'; ` +
+		`(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; ` +
+		`Write-Output '__MEM__'; ` +
+		`$os = Get-CimInstance Win32_OperatingSystem; "$($os.TotalVisibleMemorySize) $($os.FreePhysicalMemory)"; ` +
+		`Write-Output '__DISK__'; ` +
+		`$d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'"; "$($d.Size) $($d.FreeSpace) $($d.DeviceID)"`
+}
+
 // Parse transforms the raw output from RemoteProbeCommand into ServerMetrics.
 func (c *Collector) Parse(sessionID, raw string) (model.ServerMetrics, error) {
 	var m model.ServerMetrics
@@ -231,6 +244,47 @@ func (c *Collector) Parse(sessionID, raw string) (model.ServerMetrics, error) {
 			m.MemTotalMB = round1(totalBytes / (1024 * 1024))
 			m.MemUsedMB = round1(usedBytes / (1024 * 1024))
 			m.MemPercent = clampPct(usedBytes * 100 / totalBytes)
+		}
+	} else if osType == "windows" {
+		if len(cpuLines) > 0 {
+			if v, err := strconv.ParseFloat(strings.ReplaceAll(cpuLines[0], ",", "."), 64); err == nil {
+				m.CPUPercent = clampPct(v)
+			}
+		}
+		if len(memLines) > 0 {
+			parts := strings.Fields(memLines[0])
+			if len(parts) >= 2 {
+				totalKB, e1 := strconv.ParseFloat(parts[0], 64)
+				freeKB, e2 := strconv.ParseFloat(parts[1], 64)
+				if e1 == nil && e2 == nil && totalKB > 0 {
+					usedKB := totalKB - freeKB
+					if usedKB < 0 {
+						usedKB = 0
+					}
+					m.MemTotalMB = round1(totalKB / 1024)
+					m.MemUsedMB = round1(usedKB / 1024)
+					m.MemPercent = clampPct(usedKB * 100 / totalKB)
+				}
+			}
+		}
+		if len(diskLines) > 0 {
+			parts := strings.Fields(diskLines[0])
+			if len(parts) >= 2 {
+				sizeBytes, e1 := strconv.ParseFloat(parts[0], 64)
+				freeBytes, e2 := strconv.ParseFloat(parts[1], 64)
+				if e1 == nil && e2 == nil && sizeBytes > 0 {
+					usedBytes := sizeBytes - freeBytes
+					if usedBytes < 0 {
+						usedBytes = 0
+					}
+					m.DiskTotalGB = round1(sizeBytes / (1024 * 1024 * 1024))
+					m.DiskUsedGB = round1(usedBytes / (1024 * 1024 * 1024))
+					m.DiskPercent = clampPct(usedBytes * 100 / sizeBytes)
+					if len(parts) >= 3 {
+						m.DiskMount = parts[2]
+					}
+				}
+			}
 		}
 	}
 

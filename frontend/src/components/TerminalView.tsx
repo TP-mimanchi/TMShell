@@ -101,6 +101,37 @@ interface TerminalViewProps {
   onNotify: (msg: string, type?: 'info' | 'error') => void
 }
 
+let sharedBellAudioCtx: AudioContext | null = null
+
+function playTerminalBellTone() {
+  try {
+    if (!sharedBellAudioCtx || sharedBellAudioCtx.state === 'closed') {
+      sharedBellAudioCtx = new AudioContext()
+    }
+    const ctx = sharedBellAudioCtx
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {})
+    }
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = 'sine'
+    osc.frequency.value = 880
+    gain.gain.value = 0.05
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.onended = () => {
+      osc.disconnect()
+      gain.disconnect()
+    }
+    osc.start()
+    osc.stop(ctx.currentTime + 0.08)
+  } catch {
+    // ignore audio unavailability
+  }
+}
+
+const MAX_PROMPT_DECORATIONS = 400
+
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64)
   const bytes = new Uint8Array(bin.length)
@@ -243,8 +274,6 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           await api.startLocalTerminal(connId, cols, rows)
         } else if (tab.hostId) {
           await api.connectSSH(connId, tab.hostId, cols, rows)
-        } else if (tab.quickConfig) {
-          await api.connectQuickSSH(connId, tab.quickConfig, cols, rows)
         }
 
         if (isCancelled() || connIdRef.current !== connId) {
@@ -286,7 +315,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         offExit()
       }
     },
-    [tab.id, tab.kind, tab.hostId, tab.quickConfig, tab.subtitle, onStatusChange],
+    [tab.id, tab.kind, tab.hostId, tab.subtitle, onStatusChange],
   )
 
   useEffect(() => {
@@ -316,7 +345,9 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
     const fit = new FitAddon()
     const search = new SearchAddon()
-    const links = new WebLinksAddon()
+    const links = new WebLinksAddon((_event, uri) => {
+      api.openExternalURL(uri)
+    })
 
     term.loadAddon(fit)
     term.loadAddon(search)
@@ -373,6 +404,13 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           el: null,
         }
         decorationsRef.current.push(entry)
+        while (decorationsRef.current.length > MAX_PROMPT_DECORATIONS) {
+          const oldest = decorationsRef.current.shift()
+          if (oldest) {
+            oldest.deco.dispose()
+            oldest.marker.dispose()
+          }
+        }
 
         deco.onRender((el) => {
           entry.el = el
@@ -396,20 +434,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
     const bellDisposable = term.onBell(() => {
       if (settingsRef.current.bellStyle === 'sound') {
-        try {
-          const ctx = new AudioContext()
-          const osc = ctx.createOscillator()
-          const gain = ctx.createGain()
-          osc.type = 'sine'
-          osc.frequency.value = 880
-          gain.gain.value = 0.05
-          osc.connect(gain)
-          gain.connect(ctx.destination)
-          osc.start()
-          osc.stop(ctx.currentTime + 0.08)
-        } catch {
-          // ignore
-        }
+        playTerminalBellTone()
       }
     })
 
@@ -580,15 +605,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     e.preventDefault()
     try {
       const text = await api.clipboardGetText()
-      if (!text) return
-      const id = connIdRef.current
-      if (!id) return
-      if (tab.kind === 'local') {
-        await api.writeLocalTerminal(id, text)
-      } else {
-        await api.writeSSH(id, text)
-      }
-      termRef.current?.focus()
+      if (!text || !connIdRef.current || !termRef.current) return
+      // Use xterm's paste() so Bracketed Paste Mode (\x1b[200~...\x1b[201~) protects multiline pastes
+      termRef.current.paste(text)
+      termRef.current.focus()
     } catch {
       // ignore
     }

@@ -63,6 +63,11 @@ export const SftpPage: React.FC<SftpPageProps> = ({
     left: null,
     right: null,
   })
+  const connectSeqRef = useRef<{ left: number; right: number }>({
+    left: 0,
+    right: 0,
+  })
+  const unmountedRef = useRef(false)
   const panesRef = useRef<{ left: PaneState; right: PaneState }>({
     left: leftPane,
     right: rightPane,
@@ -82,14 +87,20 @@ export const SftpPage: React.FC<SftpPageProps> = ({
     )
   }, [hosts])
 
-  // Close both SFTP sessions cleanly when leaving SftpPage
+  // Close both SFTP sessions cleanly when leaving SftpPage (and invalidate any in-flight dials)
   useEffect(() => {
+    unmountedRef.current = false
     return () => {
+      unmountedRef.current = true
+      connectSeqRef.current.left += 1
+      connectSeqRef.current.right += 1
       if (sessionsRef.current.left) {
         api.closeSFTP(sessionsRef.current.left).catch(() => {})
+        sessionsRef.current.left = null
       }
       if (sessionsRef.current.right) {
         api.closeSFTP(sessionsRef.current.right).catch(() => {})
+        sessionsRef.current.right = null
       }
     }
   }, [])
@@ -108,6 +119,7 @@ export const SftpPage: React.FC<SftpPageProps> = ({
   const connectPane = useCallback(
     async (side: PaneSide, hostId: string) => {
       if (!hostId) return
+      const reqSeq = ++connectSeqRef.current[side]
       updatePane(side, (prev) => ({
         ...prev,
         selectedHostId: hostId,
@@ -120,8 +132,16 @@ export const SftpPage: React.FC<SftpPageProps> = ({
           sessionsRef.current[side] = null
           await api.closeSFTP(oldSession).catch(() => {})
         }
+        if (unmountedRef.current || connectSeqRef.current[side] !== reqSeq) {
+          return
+        }
         const nextId = `sftp_${side}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
         const wd = await api.openStandaloneSFTP(nextId, hostId)
+        if (unmountedRef.current || connectSeqRef.current[side] !== reqSeq) {
+          // Unmounted or superseded while SSH/SFTP handshake was in flight: close immediately
+          api.closeSFTP(nextId).catch(() => {})
+          return
+        }
         const resolvedWd = wd || '/'
         sessionsRef.current[side] = nextId
         updatePane(side, (prev) => ({
@@ -135,6 +155,9 @@ export const SftpPage: React.FC<SftpPageProps> = ({
           error: '',
         }))
       } catch (err: any) {
+        if (unmountedRef.current || connectSeqRef.current[side] !== reqSeq) {
+          return
+        }
         const msg = String(err?.message || err)
         updatePane(side, (prev) => ({
           ...prev,
@@ -149,13 +172,16 @@ export const SftpPage: React.FC<SftpPageProps> = ({
 
   const disconnectPane = useCallback(
     async (side: PaneSide) => {
+      connectSeqRef.current[side] += 1
       const oldSession = sessionsRef.current[side]
       sessionsRef.current[side] = null
       if (oldSession) {
         await api.closeSFTP(oldSession).catch(() => {})
       }
+      if (unmountedRef.current) return
       updatePane(side, (prev) => ({
         ...prev,
+        connecting: false,
         connectedHostId: null,
         sessionId: null,
         error: '',

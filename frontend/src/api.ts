@@ -26,7 +26,6 @@ interface WailsAppBindings {
   CloseLocalTerminal(sessionId: string): Promise<void>
 
   ConnectSSH(sessionId: string, hostId: string, cols: number, rows: number): Promise<void>
-  ConnectQuickSSH(sessionId: string, cfg: HostConfig, cols: number, rows: number): Promise<void>
   WriteSSH(sessionId: string, data: string): Promise<void>
   ResizeSSH(sessionId: string, cols: number, rows: number): Promise<void>
   CloseSSH(sessionId: string): Promise<void>
@@ -73,6 +72,7 @@ interface WailsRuntime {
   EventsOff(eventName: string, ...additionalEventNames: string[]): void
   ClipboardGetText(): Promise<string>
   ClipboardSetText(text: string): Promise<boolean>
+  BrowserOpenURL?(url: string): void
 }
 
 declare global {
@@ -127,8 +127,6 @@ export const api = {
 
   connectSSH: (sessionId: string, hostId: string, cols: number, rows: number) =>
     getApp().ConnectSSH(sessionId, hostId, cols, rows),
-  connectQuickSSH: (sessionId: string, cfg: HostConfig, cols: number, rows: number) =>
-    getApp().ConnectQuickSSH(sessionId, cfg, cols, rows),
   writeSSH: (sessionId: string, data: string) => getApp().WriteSSH(sessionId, data),
   resizeSSH: (sessionId: string, cols: number, rows: number) =>
     getApp().ResizeSSH(sessionId, cols, rows),
@@ -188,6 +186,22 @@ export const api = {
     }
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text)
+    }
+  },
+  openExternalURL: (rawUrl: string): void => {
+    try {
+      const parsed = new URL(rawUrl)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return
+      }
+      const safeHref = parsed.toString()
+      if (window.runtime?.BrowserOpenURL) {
+        window.runtime.BrowserOpenURL(safeHref)
+        return
+      }
+      window.open(safeHref, '_blank', 'noopener,noreferrer')
+    } catch {
+      // ignore malformed URLs
     }
   },
 

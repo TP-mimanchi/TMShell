@@ -16,6 +16,7 @@ import {
   GroupClusterIcon,
   HostRackIcon,
 } from './PremiumIcons'
+import { ParticleDissolve } from './ParticleDissolve'
 
 interface HostsViewProps {
   groups: HostGroup[]
@@ -52,8 +53,20 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
   // Inline new/rename group modal state
   const [groupModalOpen, setGroupModalOpen] = useState(false)
+  const [groupModalDissolving, setGroupModalDissolving] = useState(false)
   const [editingGroup, setEditingGroup] = useState<HostGroup | null>(null)
   const [groupNameInput, setGroupNameInput] = useState('')
+
+  useEffect(() => {
+    if (!groupModalOpen || groupModalDissolving) return
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setGroupModalDissolving(true)
+      }
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [groupModalOpen, groupModalDissolving])
 
   useEffect(() => {
     if (
@@ -94,6 +107,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
   const handleGroupSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (groupModalDissolving) return
     const name = groupNameInput.trim()
     if (!name) return
     await onSaveGroup({
@@ -102,9 +116,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
       sortOrder: editingGroup?.sortOrder ?? groups.length,
       createdAt: editingGroup?.createdAt ?? 0,
     })
-    setGroupModalOpen(false)
-    setEditingGroup(null)
-    setGroupNameInput('')
+    setGroupModalDissolving(true)
   }
 
   const getTagHex = (tag: ColorTag) =>
@@ -424,47 +436,69 @@ export const HostsView: React.FC<HostsViewProps> = ({
         </div>
       </div>
 
-      {/* Group Create/Rename Modal (30% opacity monochrome frosted glass) */}
+      {/* Group Create/Rename Modal (30% opacity monochrome frosted glass + ParticleDissolve) */}
       {groupModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
-          <form
-            onSubmit={handleGroupSubmit}
-            className="w-full max-w-sm border border-white/[0.16] rounded-2xl p-5"
-            style={{
-              background: 'rgba(20, 20, 24, 0.30)',
-              backdropFilter: 'blur(32px) saturate(180%)',
-              WebkitBackdropFilter: 'blur(32px) saturate(180%)',
-              boxShadow:
-                '0 24px 60px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.16)',
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{
+            backgroundColor: groupModalDissolving
+              ? 'rgba(0, 0, 0, 0)'
+              : 'rgba(0, 0, 0, 0.52)',
+            backdropFilter: groupModalDissolving ? 'none' : 'blur(4px)',
+            WebkitBackdropFilter: groupModalDissolving ? 'none' : 'blur(4px)',
+            transition: 'background-color 350ms ease',
+          }}
+        >
+          <ParticleDissolve
+            dissolving={groupModalDissolving}
+            onComplete={() => {
+              setGroupModalOpen(false)
+              setGroupModalDissolving(false)
+              setEditingGroup(null)
+              setGroupNameInput('')
             }}
+            durationMs={760}
+            className="w-full max-w-sm"
           >
-            <h3 className="text-[15px] font-semibold text-white mb-4">
-              {editingGroup ? '重命名分组' : '新建分组'}
-            </h3>
-            <input
-              autoFocus
-              type="text"
-              value={groupNameInput}
-              onChange={(e) => setGroupNameInput(e.target.value)}
-              placeholder="请输入分组名称（如 生产环境 / ahu）"
-              className="w-full h-9 px-3 rounded-lg bg-black/45 border border-white/15 text-[13px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/40"
-            />
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setGroupModalOpen(false)}
-                className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 text-[13px] transition-colors"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-1.5 rounded-lg bg-white text-black hover:bg-zinc-200 text-[13px] font-medium transition-colors"
-              >
-                保存
-              </button>
-            </div>
-          </form>
+            <form
+              onSubmit={handleGroupSubmit}
+              className="w-full border border-white/[0.16] rounded-2xl p-5"
+              style={{
+                background: 'rgba(20, 20, 24, 0.30)',
+                backdropFilter: 'blur(32px) saturate(180%)',
+                WebkitBackdropFilter: 'blur(32px) saturate(180%)',
+                boxShadow:
+                  '0 24px 60px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.16)',
+              }}
+            >
+              <h3 className="text-[15px] font-semibold text-white mb-4">
+                {editingGroup ? '重命名分组' : '新建分组'}
+              </h3>
+              <input
+                autoFocus
+                type="text"
+                value={groupNameInput}
+                onChange={(e) => setGroupNameInput(e.target.value)}
+                placeholder="请输入分组名称（如 生产环境 / ahu）"
+                className="w-full h-9 px-3 rounded-lg bg-black/45 border border-white/15 text-[13px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/40"
+              />
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setGroupModalDissolving(true)}
+                  className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 text-[13px] transition-colors"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 rounded-lg bg-white text-black hover:bg-zinc-200 text-[13px] font-medium transition-colors"
+                >
+                  保存
+                </button>
+              </div>
+            </form>
+          </ParticleDissolve>
         </div>
       )}
     </div>

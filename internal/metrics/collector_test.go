@@ -32,3 +32,29 @@ __DISK__
 		t.Fatalf("unexpected disk metrics: %+v", m)
 	}
 }
+
+func TestParseWindowsMetrics(t *testing.T) {
+	c := NewCollector()
+	raw := `
+__OS__windows
+__CPU__
+35.5
+__MEM__
+16777216 8388608
+__DISK__
+214748364800 107374182400 C:
+`
+	m, err := c.Parse("win1", raw)
+	if err != nil {
+		t.Fatalf("Parse windows metrics failed: %v", err)
+	}
+	if m.CPUPercent != 35.5 {
+		t.Fatalf("expected CPUPercent 35.5, got %.1f", m.CPUPercent)
+	}
+	if m.MemPercent != 50.0 || m.MemTotalMB != 16384.0 {
+		t.Fatalf("unexpected windows memory metrics: %+v", m)
+	}
+	if m.DiskPercent != 50.0 || m.DiskTotalGB != 200.0 || m.DiskMount != "C:" {
+		t.Fatalf("unexpected windows disk metrics: %+v", m)
+	}
+}

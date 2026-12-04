@@ -193,19 +193,23 @@ func (m *Manager) strictHostKeyCallback() ssh.HostKeyCallback {
 func (m *Manager) tofuHostKeyCallback() ssh.HostKeyCallback {
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		if m.knownHostsPath == "" {
-			return nil
+			return errors.New("未配置 known_hosts 文件路径")
 		}
 		m.knownHostsMu.Lock()
 		defer m.knownHostsMu.Unlock()
 
 		if _, err := os.Stat(m.knownHostsPath); os.IsNotExist(err) {
-			_ = os.MkdirAll(filepath.Dir(m.knownHostsPath), 0o700)
-			_ = os.WriteFile(m.knownHostsPath, []byte{}, 0o600)
+			if err := os.MkdirAll(filepath.Dir(m.knownHostsPath), 0o700); err != nil {
+				return fmt.Errorf("创建 known_hosts 目录失败: %w", err)
+			}
+			if err := os.WriteFile(m.knownHostsPath, []byte{}, 0o600); err != nil {
+				return fmt.Errorf("初始化 known_hosts 文件失败: %w", err)
+			}
 		}
 
 		cb, err := knownhosts.New(m.knownHostsPath)
 		if err != nil {
-			return nil
+			return fmt.Errorf("读取或解析 known_hosts 失败 (%s): %w（可在「设置 → 数据与安全」清空已知指纹）", m.knownHostsPath, err)
 		}
 		err = cb(hostname, remote, key)
 		if err == nil {
@@ -217,9 +221,16 @@ func (m *Manager) tofuHostKeyCallback() ssh.HostKeyCallback {
 			if len(keyErr.Want) == 0 {
 				line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
 				f, ferr := os.OpenFile(m.knownHostsPath, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
-				if ferr == nil {
-					_, _ = f.WriteString(line + "\n")
-					_ = f.Close()
+				if ferr != nil {
+					return fmt.Errorf("写入主机指纹失败: %w", ferr)
+				}
+				_, werr := f.WriteString(line + "\n")
+				cerr := f.Close()
+				if werr != nil {
+					return fmt.Errorf("保存主机指纹失败: %w", werr)
+				}
+				if cerr != nil {
+					return fmt.Errorf("关闭 known_hosts 失败: %w", cerr)
 				}
 				return nil
 			}
@@ -231,13 +242,12 @@ func (m *Manager) tofuHostKeyCallback() ssh.HostKeyCallback {
 
 // detectRemoteShell silently probes whether the remote host has bash/zsh and mktemp.
 func detectRemoteShell(client *ssh.Client) string {
+	s, err := client.NewSession()
+	if err != nil {
+		return ""
+	}
 	done := make(chan string, 1)
 	go func() {
-		s, err := client.NewSession()
-		if err != nil {
-			done <- ""
-			return
-		}
 		defer s.Close()
 		var out bytes.Buffer
 		s.Stdout = &out
@@ -253,6 +263,8 @@ func detectRemoteShell(client *ssh.Client) string {
 	case sh := <-done:
 		return sh
 	case <-time.After(2 * time.Second):
+		// Actively close the probe session so the goroutine unblocks immediately
+		_ = s.Close()
 		return ""
 	}
 }
@@ -263,23 +275,23 @@ func buildStyledRemoteStartCmd(remoteShell string, opts ConnectOptions) string {
 		snippet := shellstyle.ZshInitSnippet(opts.PromptStyle, opts.FileColorEnhanced)
 		return fmt.Sprintf(`_TMS_ZD=$(mktemp -d /tmp/.tmshell_zsh.XXXXXX) && export _TMS_ZD && cat <<'__TMSHELL_EOF__' > "$_TMS_ZD/.zshrc"
 export ZDOTDIR="$HOME"
+rm -rf "$_TMS_ZD" 2>/dev/null
+unset _TMS_ZD
 [ -f "$HOME/.zshenv" ] && source "$HOME/.zshenv" 2>/dev/null
 [ -f "$HOME/.zprofile" ] && source "$HOME/.zprofile" 2>/dev/null
 [ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc" 2>/dev/null
 %s
-rm -rf "$_TMS_ZD" 2>/dev/null
-unset _TMS_ZD
 __TMSHELL_EOF__
 ZDOTDIR="$_TMS_ZD" exec zsh -i`, snippet)
 	case "bash":
 		snippet := shellstyle.BashInitSnippet(opts.PromptStyle, opts.FileColorEnhanced)
 		return fmt.Sprintf(`_TMS_RC=$(mktemp /tmp/.tmshell_rc.XXXXXX) && export _TMS_RC && cat <<'__TMSHELL_EOF__' > "$_TMS_RC"
+rm -f "$_TMS_RC" 2>/dev/null
+unset _TMS_RC
 [ -f /etc/profile ] && . /etc/profile 2>/dev/null
 if [ -f "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile" 2>/dev/null; elif [ -f "$HOME/.profile" ]; then . "$HOME/.profile" 2>/dev/null; fi
 [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc" 2>/dev/null
 %s
-rm -f "$_TMS_RC" 2>/dev/null
-unset _TMS_RC
 __TMSHELL_EOF__
 exec bash --rcfile "$_TMS_RC" -i`, snippet)
 	default:

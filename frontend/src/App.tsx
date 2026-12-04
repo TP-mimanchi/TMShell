@@ -60,6 +60,7 @@ export default function App() {
   const [tabs, setTabs] = useState<TerminalTab[]>([])
   const [autoSaveState, setAutoSaveState] = useState<'idle' | 'saving' | 'saved'>('idle')
   const saveTimerRef = useRef<number | null>(null)
+  const toastTimerRef = useRef<number | null>(null)
   const navMenuRef = useRef<HTMLDivElement>(null)
 
   // Close floating nav popover on outside click or Escape
@@ -89,8 +90,12 @@ export default function App() {
 
   const notify = useCallback((msg: string, type: 'info' | 'error' = 'info') => {
     setToast({ msg, type })
-    setTimeout(() => {
-      setToast((prev) => (prev?.msg === msg ? null : prev))
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null)
+      toastTimerRef.current = null
     }, 3200)
   }, [])
 
@@ -142,7 +147,7 @@ export default function App() {
   // Modals
   const [hostModal, setHostModal] = useState<{
     open: boolean
-    mode: 'create' | 'edit' | 'quick'
+    mode: 'create' | 'edit'
     initial?: Partial<HostConfig>
   }>({ open: false, mode: 'create' })
   const [importModalOpen, setImportModalOpen] = useState(false)
@@ -175,7 +180,6 @@ export default function App() {
       title: host.name || host.host,
       subtitle: `${host.username}@${host.host}:${host.port}`,
       hostId: host.id || undefined,
-      quickConfig: host.id ? undefined : host,
       status: 'connecting',
     }
     setTabs((prev) => [...prev, tab])
@@ -211,13 +215,8 @@ export default function App() {
   }
 
   const handleSaveHost = async (cfg: HostConfig) => {
-    if (hostModal.mode === 'quick') {
-      openSSHTab(cfg)
-      return
-    }
     await api.saveHost(cfg)
     await reloadData()
-    notify(hostModal.mode === 'edit' ? '主机配置已更新' : '已添加新主机')
   }
 
   const handleDeleteHost = (host: HostConfig) => {
@@ -525,9 +524,8 @@ export default function App() {
         <ImportModal
           groups={groups}
           onClose={() => setImportModalOpen(false)}
-          onImported={(count) => {
+          onImported={() => {
             reloadData()
-            notify(`成功导入 ${count} 台 SSH 主机`)
           }}
         />
       )}

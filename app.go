@@ -98,11 +98,15 @@ func (a *App) DeleteGroup(id string) error {
 // --- Hosts ---
 
 func (a *App) ListHosts() []model.HostConfig {
-	return a.store.ListHosts()
+	return a.store.ListHostsSafe()
 }
 
 func (a *App) SaveHost(h model.HostConfig) (model.HostConfig, error) {
-	return a.store.SaveHost(h)
+	saved, err := a.store.SaveHost(h)
+	if err != nil {
+		return model.HostConfig{}, err
+	}
+	return store.MaskHostSecrets(saved), nil
 }
 
 func (a *App) DeleteHost(id string) error {
@@ -207,38 +211,6 @@ func (a *App) ConnectSSH(sessionID, hostID string, cols, rows int) error {
 	return err
 }
 
-func (a *App) ConnectQuickSSH(sessionID string, cfg model.HostConfig, cols, rows int) error {
-	settings := a.store.GetSettings()
-	if cfg.Port <= 0 {
-		cfg.Port = settings.DefaultSshPort
-		if cfg.Port <= 0 {
-			cfg.Port = 22
-		}
-	}
-	if cfg.Username == "" {
-		cfg.Username = settings.DefaultSshUser
-		if cfg.Username == "" {
-			cfg.Username = "root"
-		}
-	}
-	if cfg.KeepAliveInterval <= 0 {
-		cfg.KeepAliveInterval = settings.KeepAliveInterval
-	}
-	return a.sshMgr.Connect(
-		sessionID,
-		cfg,
-		cols,
-		rows,
-		a.sshConnectOpts(settings),
-		func(id string, data []byte) {
-			runtime.EventsEmit(a.ctx, "terminal:data:"+id, base64.StdEncoding.EncodeToString(data))
-		},
-		func(id string, errMsg string) {
-			runtime.EventsEmit(a.ctx, "terminal:exit:"+id, errMsg)
-		},
-	)
-}
-
 func (a *App) WriteSSH(sessionID string, data string) error {
 	return a.sshMgr.Write(sessionID, []byte(data))
 }
@@ -266,7 +238,12 @@ func (a *App) GetSSHMetrics(sessionID string) (model.ServerMetrics, error) {
 
 func (a *App) GetLocalMetrics(sessionID string) (model.ServerMetrics, error) {
 	if goruntime.GOOS == "windows" {
-		return model.ServerMetrics{}, fmt.Errorf("local metrics not supported on windows yet")
+		script := a.metricsCol.WindowsLocalProbeScript()
+		out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+		if err != nil && len(out) == 0 {
+			return model.ServerMetrics{}, err
+		}
+		return a.metricsCol.Parse(sessionID, string(out))
 	}
 	cmdStr := a.metricsCol.RemoteProbeCommand(sessionID)
 	out, err := exec.Command("/bin/sh", "-c", cmdStr).Output()
@@ -338,7 +315,10 @@ func (a *App) SFTPUploadWithDialog(sessionID, remoteDir string) (int, error) {
 	if err != nil || len(files) == 0 {
 		return 0, err
 	}
-	ctx, finish := a.sftpMgr.BeginTransfer(sessionID)
+	ctx, finish, err := a.sftpMgr.BeginTransfer(sessionID)
+	if err != nil {
+		return 0, err
+	}
 	defer finish()
 
 	opts := a.sftpTransferOpts(a.store.GetSettings())
@@ -367,7 +347,10 @@ func (a *App) SFTPUploadFolderWithDialog(sessionID, remoteDir string) (int, erro
 	if err != nil || localDir == "" {
 		return 0, err
 	}
-	ctx, finish := a.sftpMgr.BeginTransfer(sessionID)
+	ctx, finish, err := a.sftpMgr.BeginTransfer(sessionID)
+	if err != nil {
+		return 0, err
+	}
 	defer finish()
 
 	opts := a.sftpTransferOpts(a.store.GetSettings())
@@ -381,7 +364,10 @@ func (a *App) SFTPUploadFolderWithDialog(sessionID, remoteDir string) (int, erro
 }
 
 func (a *App) SFTPTransferBetween(srcSessionID, srcPath, dstSessionID, dstDir string) (int, error) {
-	ctx, finish := a.sftpMgr.BeginTransfer(dstSessionID)
+	ctx, finish, err := a.sftpMgr.BeginTransfer(dstSessionID)
+	if err != nil {
+		return 0, err
+	}
 	defer finish()
 
 	opts := a.sftpTransferOpts(a.store.GetSettings())
@@ -437,7 +423,10 @@ func (a *App) SFTPDownloadWithDialog(sessionID, remotePath string) (string, erro
 		}
 	}
 
-	ctx, finish := a.sftpMgr.BeginTransfer(sessionID)
+	ctx, finish, err := a.sftpMgr.BeginTransfer(sessionID)
+	if err != nil {
+		return "", err
+	}
 	defer finish()
 
 	finalPath, skipped, err := a.sftpMgr.DownloadFile(ctx, sessionID, remotePath, savePath, a.sftpTransferOpts(settings), func(p model.TransferProgress) {
