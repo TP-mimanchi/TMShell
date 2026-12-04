@@ -1,0 +1,201 @@
+name: Release TMShell
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS Universal (.dmg)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install Wails CLI v2
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+
+      - name: Run Go unit tests
+        run: go test -race -v ./internal/...
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Build macOS Universal App
+        run: |
+          export PATH="$HOME/go/bin:$PATH"
+          wails build -platform darwin/universal -s -skipbindings -clean
+
+      - name: Package macOS .dmg installer
+        run: |
+          chmod +x scripts/package-dmg.sh
+          mkdir -p release-assets
+          ./scripts/package-dmg.sh \
+            "build/bin/TMShell.app" \
+            "${{ steps.ver.outputs.tag }}" \
+            "macOS-universal" \
+            "release-assets/TMShell-${{ steps.ver.outputs.tag }}-macOS-universal.dmg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: release-assets/*.dmg
+
+  build-windows:
+    name: Build Windows amd64 (.zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "tag=${{ github.event.inputs.version }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "tag=${{ github.ref_name }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install Wails CLI v2
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Build Windows amd64 Executable
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:USERPROFILE\go\bin;$env:PATH"
+          wails build -platform windows/amd64 -s -skipbindings -clean
+
+      - name: Package Windows .zip archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Compress-Archive -Path "build\bin\TMShell.exe" -DestinationPath "release-assets\TMShell-${{ steps.ver.outputs.tag }}-Windows-amd64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: release-assets/*.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: release-assets
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: TMShell ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## TMShell ${{ steps.ver.outputs.tag }}
+
+            轻量级跨平台桌面端 SSH / 双栏 SFTP / 本地终端客户端（macOS & Windows）。
+
+            ### 安装包说明
+            - **macOS (Apple Silicon & Intel 通用版)**：`TMShell-${{ steps.ver.outputs.tag }}-macOS-universal.dmg`
+            - **Windows (x64)**：`TMShell-${{ steps.ver.outputs.tag }}-Windows-amd64.zip`
+
+            ### macOS 首次打开提示处理
+            本免费开源版本未购买 Apple Developer 签名证书，若首次打开提示「无法验证开发者」或「已损坏，无法打开」，请将 `TMShell.app` 拖入「应用程序」后，在系统终端执行一次以下命令放行即可：
+            ```bash
+            xattr -cr /Applications/TMShell.app
+            ```
+          files: |
+            release-assets/*.dmg
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

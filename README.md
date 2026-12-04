@@ -4,6 +4,19 @@
 
 ---
 
+## 下载与安装（GitHub Releases）
+
+直接前往 [Releases 页面](https://github.com/TP-mimanchi/TMShell/releases) 下载对应平台安装包：
+- **macOS（Apple Silicon & Intel 通用版）**：下载 `TMShell-v*-macOS-universal.dmg`，双击后将 `TMShell.app` 拖入 `Applications` 文件夹即可。
+- **Windows（x64）**：下载 `TMShell-v*-Windows-amd64.zip`，解压后双击 `TMShell.exe` 运行。
+
+> **macOS 首次打开提示处理**：本开源免费版本未购买 Apple Developer 签名证书。若首次打开提示「无法验证开发者」或「已损坏，无法打开」，请打开终端执行一次以下命令放行即可：
+> ```bash
+> xattr -cr /Applications/TMShell.app
+> ```
+
+---
+
 ## 核心特性
 
 ### 1. 主机与分组管理
@@ -111,10 +124,17 @@ wails build -s -skipbindings
 
 # 或打包通用二进制（Apple Silicon + Intel）
 wails build -s -skipbindings -platform darwin/universal
+# 打包 macOS .dmg 安装包
+chmod +x scripts/package-dmg.sh
+./scripts/package-dmg.sh build/bin/TMShell.app v1.0.0 macOS-arm64
 ```
-构建产物位于 `build/bin/TMShell.app`，可直接运行：
+构建产物位于 `build/bin/TMShell.app` 与 `build/bin/TMShell-v1.0.0-macOS-arm64.dmg`。
+
+### 自动发布新版本（GitHub Actions）
+推送形如 `v*` 的标签即可自动触发 GitHub Actions 同时构建 macOS Universal `.dmg` 与 Windows `amd64` `.zip` 并发布到 GitHub Releases：
 ```bash
-open build/bin/TMShell.app
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 ### Windows（amd64）

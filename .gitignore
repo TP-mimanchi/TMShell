@@ -1,5 +1,7 @@
 # Compiled binaries & Wails build output
 build/bin/
+release-assets/
+*.dmg
 *.exe
 *.exe~
 *.dll
