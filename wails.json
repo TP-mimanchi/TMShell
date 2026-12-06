@@ -12,7 +12,7 @@
   "info": {
     "companyName": "TMShell",
     "productName": "TMShell",
-    "productVersion": "1.0.0",
+    "productVersion": "1.1.0",
     "copyright": "Copyright © 2026 TMShell",
     "comments": "Lightweight cross-platform SSH, SFTP, and Local Terminal client"
   }

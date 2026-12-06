@@ -854,7 +854,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   终端交互与缓冲
                 </h3>
 
-                <div className="grid grid-cols-2 gap-3 pb-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pb-2">
+                  <div>
+                    <label className="block text-[12px] text-zinc-400 mb-1">
+                      终端渲染加速引擎
+                    </label>
+                    <select
+                      value={form.rendererMode || 'auto'}
+                      onChange={(e) =>
+                        updateForm({
+                          rendererMode: e.target
+                            .value as AppSettings['rendererMode'],
+                        })
+                      }
+                      className="w-full h-9 px-2.5 rounded-lg bg-black/70 border border-white/15 text-[13px] text-white"
+                    >
+                      <option value="auto">
+                        智能 WebGL2 池（活跃加速·后台零显存）
+                      </option>
+                      <option value="webgl">WebGL2 硬件加速</option>
+                      <option value="canvas">Canvas 2D 渲染</option>
+                      <option value="dom">DOM 兼容模式</option>
+                    </select>
+                  </div>
                   <div>
                     <label className="block text-[12px] text-zinc-400 mb-1">
                       历史回滚缓冲区 (行)
@@ -863,14 +885,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       value={form.scrollback}
                       onChange={(e) =>
                         updateForm({
-                          scrollback: parseInt(e.target.value, 10) || 10000,
+                          scrollback: parseInt(e.target.value, 10) || 5000,
                         })
                       }
                       className="w-full h-9 px-2.5 rounded-lg bg-black/70 border border-white/15 text-[13px] text-white"
                     >
+                      <option value={1000}>1,000 行（多开极致省内存）</option>
                       <option value={2000}>2,000 行</option>
-                      <option value={5000}>5,000 行</option>
-                      <option value={10000}>10,000 行（默认）</option>
+                      <option value={5000}>5,000 行（默认推荐）</option>
+                      <option value={10000}>10,000 行</option>
                       <option value={30000}>30,000 行</option>
                       <option value={50000}>50,000 行</option>
                     </select>

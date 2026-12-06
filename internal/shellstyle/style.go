@@ -43,8 +43,30 @@ const EyeFriendlyLSColors = "" +
 	// Logs, locks & temp files: muted cool slate
 	"*.log=38;5;245:*.lock=38;5;244:*.bak=38;5;243:*.tmp=38;5;243:*.swp=38;5;243:*.pid=38;5;244"
 
+// bashZeroForkGitFn resolves the current Git branch in pure shell builtins without
+// spawning any subshells or `git` processes (falling back to `git` only for linked worktrees).
+const bashZeroForkGitFn = `__tmshell_fast_git_ref() {
+  __TMS_BR=""
+  local d="$PWD" head=""
+  while [ -n "$d" ]; do
+    if [ -e "$d/.git" ]; then
+      if [ -r "$d/.git/HEAD" ]; then
+        IFS= read -r head < "$d/.git/HEAD" 2>/dev/null
+        case "$head" in
+          "ref: refs/heads/"*) __TMS_BR="${head#ref: refs/heads/}"; return 0 ;;
+          ?*) __TMS_BR="${head:0:7}"; return 0 ;;
+        esac
+      fi
+      __TMS_BR=$(git symbolic-ref -q --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
+      return 0
+    fi
+    d="${d%/*}"
+  done
+}
+`
+
 // BashInitSnippet generates the bash rc snippet for eye-friendly file colors,
-// OSC 7 directory sync, and the selected macOS-style hacker prompt.
+// OSC 7 directory sync, and zero-fork instant prompt rendering.
 func BashInitSnippet(promptStyle string, fileColors bool) string {
 	var b strings.Builder
 
@@ -52,11 +74,11 @@ func BashInitSnippet(promptStyle string, fileColors bool) string {
 		b.WriteString("export CLICOLOR=1\n")
 		b.WriteString(fmt.Sprintf("export LSCOLORS='%s'\n", MacOSLSCOLORS))
 		b.WriteString(fmt.Sprintf("export LS_COLORS='%s'\n", EyeFriendlyLSColors))
-		b.WriteString(`if ls --color=auto / >/dev/null 2>&1; then
+		b.WriteString(`if ls -d --color=auto / >/dev/null 2>&1; then
   alias ls='ls --color=auto'
   alias ll='ls -alh --color=auto'
   alias la='ls -A --color=auto'
-elif ls -G / >/dev/null 2>&1; then
+elif ls -d -G / >/dev/null 2>&1; then
   alias ls='ls -G'
   alias ll='ls -alhG'
   alias la='ls -AG'
@@ -67,29 +89,22 @@ alias grep='grep --color=auto' 2>/dev/null || true
 
 	switch promptStyle {
 	case "minimal":
-		b.WriteString(`__tmshell_git_branch() {
-  local br
-  br=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
-  [ -n "$br" ] && printf " \001\033[38;5;177m\002⎇ %s\001\033[0m\002" "$br"
-}
-__tmshell_prompt() {
+		b.WriteString(bashZeroForkGitFn)
+		b.WriteString(`__tmshell_prompt() {
   local ec=$?
   printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
   local sym_color='\001\033[1;38;5;84m\002'
   [ "$ec" -ne 0 ] && sym_color='\001\033[1;38;5;204m\002'
-  local git_part
-  git_part=$(__tmshell_git_branch)
+  __tmshell_fast_git_ref
+  local git_part=""
+  [ -n "$__TMS_BR" ] && git_part=" \001\033[38;5;177m\002⎇ ${__TMS_BR}\001\033[0m\002"
   PS1="\001\033]777;TMS_ICON\007\002   \001\033[1;38;5;84m\002\u@\h\001\033[0m\002 \001\033[1;38;5;75m\002\w\001\033[0m\002${git_part} ${sym_color}❯\001\033[0m\002 "
 }
 PROMPT_COMMAND="__tmshell_prompt"
 `)
 	case "hacker":
-		b.WriteString(`__tmshell_git_branch() {
-  local br
-  br=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
-  [ -n "$br" ] && printf " \001\033[38;5;242m\002·\001\033[0m\002 \001\033[38;5;177m\002⎇ %s\001\033[0m\002" "$br"
-}
-__tmshell_prompt() {
+		b.WriteString(bashZeroForkGitFn)
+		b.WriteString(`__tmshell_prompt() {
   local ec=$?
   printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
   local sym_color='\001\033[1;38;5;84m\002'
@@ -98,8 +113,9 @@ __tmshell_prompt() {
     sym_color='\001\033[1;38;5;204m\002'
     err_badge=" \001\033[38;5;204m\002✘ ${ec}\001\033[0m\002"
   fi
-  local git_part
-  git_part=$(__tmshell_git_branch)
+  __tmshell_fast_git_ref
+  local git_part=""
+  [ -n "$__TMS_BR" ] && git_part=" \001\033[38;5;242m\002·\001\033[0m\002 \001\033[38;5;177m\002⎇ ${__TMS_BR}\001\033[0m\002"
   PS1="\001\033[38;5;240m\002╭─\001\033[0m\002 \001\033]777;TMS_ICON\007\002   \001\033[1;38;5;84m\002\u@\h\001\033[0m\002 \001\033[38;5;242m\002in\001\033[0m\002 \001\033[1;38;5;75m\002\w\001\033[0m\002${git_part}${err_badge}\n\001\033[38;5;240m\002╰─\001\033[0m\002${sym_color}❯\001\033[0m\002 "
 }
 PROMPT_COMMAND="__tmshell_prompt"
@@ -120,7 +136,8 @@ esac
 }
 
 // ZshInitSnippet generates the zsh rc snippet for eye-friendly file colors,
-// OSC 7 directory sync, and the selected macOS-style hacker prompt.
+// OSC 7 directory sync, and zero-fork precmd prompt rendering (never spawning
+// subprocesses on prompt redraw or window resize).
 func ZshInitSnippet(promptStyle string, fileColors bool) string {
 	var b strings.Builder
 
@@ -128,11 +145,11 @@ func ZshInitSnippet(promptStyle string, fileColors bool) string {
 		b.WriteString("export CLICOLOR=1\n")
 		b.WriteString(fmt.Sprintf("export LSCOLORS='%s'\n", MacOSLSCOLORS))
 		b.WriteString(fmt.Sprintf("export LS_COLORS='%s'\n", EyeFriendlyLSColors))
-		b.WriteString(`if ls --color=auto / >/dev/null 2>&1; then
+		b.WriteString(`if ls -d --color=auto / >/dev/null 2>&1; then
   alias ls='ls --color=auto'
   alias ll='ls -alh --color=auto'
   alias la='ls -A --color=auto'
-elif ls -G / >/dev/null 2>&1; then
+elif ls -d -G / >/dev/null 2>&1; then
   alias ls='ls -G'
   alias ll='ls -alhG'
   alias la='ls -AG'
@@ -144,29 +161,67 @@ alias grep='grep --color=auto' 2>/dev/null || true
 	switch promptStyle {
 	case "minimal":
 		b.WriteString(`setopt PROMPT_SUBST
-__tmshell_git_branch() {
-  local br
-  br=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
-  [[ -n "$br" ]] && print -n " %F{177}⎇ ${br}%f"
-}
+typeset -g __TMS_GIT=""
 __tmshell_precmd() {
   printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "$PWD"
+  local d="$PWD" head="" br=""
+  while [[ -n "$d" ]]; do
+    if [[ -e "$d/.git" ]]; then
+      if [[ -r "$d/.git/HEAD" ]]; then
+        IFS= read -r head < "$d/.git/HEAD" 2>/dev/null
+        if [[ "$head" == "ref: refs/heads/"* ]]; then
+          br="${head#ref: refs/heads/}"
+        elif [[ -n "$head" ]]; then
+          br="${head[1,7]}"
+        fi
+      else
+        br=$(git symbolic-ref -q --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
+      fi
+      break
+    fi
+    d="${d%/*}"
+  done
+  if [[ -n "$br" ]]; then
+    br="${br//\%/%%}"
+    __TMS_GIT=" %F{177}⎇ ${br}%f"
+  else
+    __TMS_GIT=""
+  fi
 }
 autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __tmshell_precmd
-PROMPT=$'%{\e]777;TMS_ICON\a%}   %B%F{84}%n@%m%f%b %B%F{75}%~%f%b$(__tmshell_git_branch) %(?.%B%F{84}❯%f%b.%B%F{204}❯%f%b) '
+PROMPT=$'%{\e]777;TMS_ICON\a%}   %B%F{84}%n@%m%f%b %B%F{75}%~%f%b${__TMS_GIT} %(?.%B%F{84}❯%f%b.%B%F{204}❯%f%b) '
 `)
 	case "hacker":
 		b.WriteString(`setopt PROMPT_SUBST
-__tmshell_git_branch() {
-  local br
-  br=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
-  [[ -n "$br" ]] && print -n " %F{242}·%f %F{177}⎇ ${br}%f"
-}
+typeset -g __TMS_GIT=""
 __tmshell_precmd() {
   printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "$PWD"
+  local d="$PWD" head="" br=""
+  while [[ -n "$d" ]]; do
+    if [[ -e "$d/.git" ]]; then
+      if [[ -r "$d/.git/HEAD" ]]; then
+        IFS= read -r head < "$d/.git/HEAD" 2>/dev/null
+        if [[ "$head" == "ref: refs/heads/"* ]]; then
+          br="${head#ref: refs/heads/}"
+        elif [[ -n "$head" ]]; then
+          br="${head[1,7]}"
+        fi
+      else
+        br=$(git symbolic-ref -q --short HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null)
+      fi
+      break
+    fi
+    d="${d%/*}"
+  done
+  if [[ -n "$br" ]]; then
+    br="${br//\%/%%}"
+    __TMS_GIT=" %F{242}·%f %F{177}⎇ ${br}%f"
+  else
+    __TMS_GIT=""
+  fi
 }
 autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __tmshell_precmd
-PROMPT=$'%F{240}╭─%f %{\e]777;TMS_ICON\a%}   %B%F{84}%n@%m%f%b %F{242}in%f %B%F{75}%~%f%b$(__tmshell_git_branch)%(?.. %F{204}✘ %?%f)\n%F{240}╰─%f%(?.%B%F{84}❯%f%b.%B%F{204}❯%f%b) '
+PROMPT=$'%F{240}╭─%f %{\e]777;TMS_ICON\a%}   %B%F{84}%n@%m%f%b %F{242}in%f %B%F{75}%~%f%b${__TMS_GIT}%(?.. %F{204}✘ %?%f)\n%F{240}╰─%f%(?.%B%F{84}❯%f%b.%B%F{204}❯%f%b) '
 `)
 	default:
 		b.WriteString(`__tmshell_precmd() {

@@ -139,13 +139,11 @@ if [ -f "$HOME/.bash_profile" ]; then source "$HOME/.bash_profile" 2>/dev/null; 
 	}
 
 	go func() {
-		buf := make([]byte, 8192)
+		buf := make([]byte, 32*1024)
 		for {
 			n, err := ptmx.Read(buf)
 			if n > 0 && onOutput != nil {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				onOutput(sessionID, chunk)
+				onOutput(sessionID, buf[:n])
 			}
 			if err != nil {
 				var errMsg string

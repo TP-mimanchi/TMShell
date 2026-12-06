@@ -40,9 +40,10 @@
 
 ## ✨ 一、核心特性
 
-- 🖥️ **主机与分组管理** — 全宽极简布局 + 左上角悬浮毛玻璃导航；支持分组管理、7 色标签筛选与 `~/.ssh/config` 一键导入。
-- ⚡ **高性能 SSH & 本地终端** — 纯 Go SSH2 引擎 + 跨平台本地 PTY（macOS/Linux `zsh/bash`、Windows `PowerShell/CMD`），多标签会话保活不断连。
-- 📊 **顶部实时资源监控** — 终端顶栏实时展示服务器 **磁盘 / 内存 / CPU** 占用，一眼掌控运行状态。
+- 🖥️ **主机与分组管理** — 全宽极简布局 + 左上角悬浮毛玻璃导航；支持即时搜索、并发 TCP 延迟测速、一键批量连接、分组管理、7 色标签筛选与 `~/.ssh/config` 导入。
+- ⚡ **零延迟多开 SSH & 本地终端** — 纯 Go SSH2 多路复用连接池 + WebGL2 动态显存池渲染（活跃窗格硬件加速、后台标签零 GPU 显存）+ 0ms 交互快径微批流引擎，轻松流畅运行 10–30+ 并发 SSH 页面且极省内存。
+- 🧩 **同屏分屏 · 命令广播 · 快捷片段** — 支持 **单屏 / 左右双分屏 / 四宫格同屏** 无损切换、多机同步广播输入、内置可定制 DevOps 快捷命令库与 `⌘K` 全局快速跳转面板。
+- 📊 **顶部实时资源与延迟监控** — 终端顶栏实时展示 SSH 隧道 **RTT 毫秒延迟** 及服务器 **磁盘 / 内存 / CPU / 负载** 占用，一眼掌控运行状态。
 - 🎨 **高度个性化视觉** — 6 套终端配色（含经典奶白）、窗口毛玻璃透明度实时调节，以及 **紫色雕塑 / 魔眼 / 武士面具** 三大提示符首位图标系列。
 - 🔄 **双栏 SFTP 服务器互传** — 左右双卡片独立选服，支持 **鼠标拖拽 / 右键** 内存流式直传文件与文件夹，传输可随时一键取消。
 - 📂 **终端内 SFTP 侧边栏** — 复用当前 SSH 连接一键展开，支持 OSC 7 自动跟随终端目录，内置新建、上传、重命名、删除与粒子沙湮灭动效。
@@ -140,7 +141,7 @@ TMShell/
 
 ```bash
 # 1. 安装前端依赖
-cd frontend && pnpm install && cd ..
+cd frontend && npm install && cd ..
 
 # 2. 启动本地热重载开发模式
 wails dev
@@ -157,10 +158,10 @@ cd frontend && pnpm run build && cd ..
 
 # 打包 macOS Universal 通用版并生成 .dmg 镜像
 wails build -platform darwin/universal -s -skipbindings -clean
-./scripts/package-dmg.sh build/bin/TMShell.app v1.0.0 macOS-universal
+./scripts/package-dmg.sh build/bin/TMShell.app v1.1.0 macOS-universal
 
 # 推送 v* 标签自动触发 GitHub Actions 构建 macOS + Windows 并发布 Release
-git tag v1.0.1 && git push origin v1.0.1
+git tag v1.1.0 && git push origin v1.1.0
 ```
 
 ---

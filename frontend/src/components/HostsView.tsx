@@ -1,16 +1,28 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  Activity,
   ArrowUpDown,
   Download,
   Edit3,
   FolderOpen,
+  Layers,
   LayoutGrid,
   List,
+  Loader2,
   Plus,
+  Search,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react'
-import { COLOR_TAGS, ColorTag, HostConfig, HostGroup } from '../types'
+import {
+  COLOR_TAGS,
+  ColorTag,
+  HostConfig,
+  HostGroup,
+  HostPingResult,
+} from '../types'
+import { api } from '../api'
 import {
   AllHostsMatrixIcon,
   GroupClusterIcon,
@@ -22,6 +34,7 @@ interface HostsViewProps {
   groups: HostGroup[]
   hosts: HostConfig[]
   onConnectHost: (host: HostConfig) => void
+  onConnectHostsBatch?: (hosts: HostConfig[]) => void
   onOpenSftpHost: (host: HostConfig) => void
   onOpenLocalTerminal: () => void
   onCreateHost: (defaultGroupId: string) => void
@@ -36,6 +49,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
   groups,
   hosts,
   onConnectHost,
+  onConnectHostsBatch,
   onOpenSftpHost,
   onOpenLocalTerminal,
   onCreateHost,
@@ -47,9 +61,15 @@ export const HostsView: React.FC<HostsViewProps> = ({
 }) => {
   const [selectedGroupId, setSelectedGroupId] = useState<string>('all')
   const [selectedColor, setSelectedColor] = useState<ColorTag | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
   const [groupSortAsc, setGroupSortAsc] = useState(true)
   const [hostSortAsc, setHostSortAsc] = useState(true)
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list')
+
+  // TCP Ping Latency states
+  const [pingMap, setPingMap] = useState<Record<string, HostPingResult>>({})
+  const [pingingAll, setPingingAll] = useState(false)
+  const [pingingIds, setPingingIds] = useState<Record<string, boolean>>({})
 
   // Inline new/rename group modal state
   const [groupModalOpen, setGroupModalOpen] = useState(false)
@@ -87,13 +107,28 @@ export const HostsView: React.FC<HostsViewProps> = ({
     return arr
   }, [groups, groupSortAsc])
 
+  const groupCounts = useMemo(() => {
+    const map: Record<string, number> = {}
+    for (const h of hosts) {
+      if (h.groupId) {
+        map[h.groupId] = (map[h.groupId] || 0) + 1
+      }
+    }
+    return map
+  }, [hosts])
+
   const filteredHosts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
     const arr = hosts.filter((h) => {
       if (selectedGroupId !== 'all' && h.groupId !== selectedGroupId) {
         return false
       }
       if (selectedColor && h.colorTag !== selectedColor) {
         return false
+      }
+      if (q) {
+        const hay = `${h.name} ${h.host} ${h.username} ${h.port}`.toLowerCase()
+        if (!hay.includes(q)) return false
       }
       return true
     })
@@ -103,7 +138,37 @@ export const HostsView: React.FC<HostsViewProps> = ({
         : b.name.localeCompare(a.name),
     )
     return arr
-  }, [hosts, selectedGroupId, selectedColor, hostSortAsc])
+  }, [hosts, selectedGroupId, selectedColor, searchQuery, hostSortAsc])
+
+  const handlePingSingle = useCallback(async (hostId: string) => {
+    setPingingIds((prev) => ({ ...prev, [hostId]: true }))
+    try {
+      const res = await api.pingHost(hostId)
+      setPingMap((prev) => ({ ...prev, [hostId]: res }))
+    } catch {
+      // ignore
+    } finally {
+      setPingingIds((prev) => ({ ...prev, [hostId]: false }))
+    }
+  }, [])
+
+  const handlePingFiltered = useCallback(async () => {
+    if (pingingAll || filteredHosts.length === 0) return
+    setPingingAll(true)
+    try {
+      const ids = filteredHosts.map((h) => h.id)
+      const results = await api.pingHosts(ids)
+      const next: Record<string, HostPingResult> = {}
+      for (const r of results || []) {
+        next[r.hostId] = r
+      }
+      setPingMap((prev) => ({ ...prev, ...next }))
+    } catch {
+      // ignore
+    } finally {
+      setPingingAll(false)
+    }
+  }, [pingingAll, filteredHosts])
 
   const handleGroupSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -122,10 +187,58 @@ export const HostsView: React.FC<HostsViewProps> = ({
   const getTagHex = (tag: ColorTag) =>
     COLOR_TAGS.find((c) => c.id === tag)?.hex ?? ''
 
+  const renderPingBadge = (h: HostConfig) => {
+    const busy = pingingAll || pingingIds[h.id]
+    const info = pingMap[h.id]
+    if (busy) {
+      return (
+        <span className="px-1.5 py-0.5 rounded-md bg-white/[0.06] border border-white/10 text-[10px] text-zinc-400 flex items-center gap-1 shrink-0">
+          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+          <span>测速</span>
+        </span>
+      )
+    }
+    if (!info) return null
+    if (!info.reachable) {
+      return (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            handlePingSingle(h.id)
+          }}
+          title={`连接超时 (${info.error || '不可达'})，点击重测`}
+          className="px-1.5 py-0.5 rounded-md bg-rose-500/15 border border-rose-400/25 text-[10px] font-mono text-rose-300 shrink-0"
+        >
+          离线
+        </button>
+      )
+    }
+    const cls =
+      info.latencyMs < 60
+        ? 'bg-[#00F5A0]/12 border-[#00F5A0]/25 text-[#00F5A0]'
+        : info.latencyMs < 160
+          ? 'bg-amber-500/15 border-amber-400/25 text-amber-300'
+          : 'bg-rose-500/15 border-rose-400/25 text-rose-300'
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation()
+          handlePingSingle(h.id)
+        }}
+        title={`TCP 握手延迟 ${info.latencyMs} ms（点击重新测速）`}
+        className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono leading-none shrink-0 ${cls}`}
+      >
+        {info.latencyMs}ms
+      </button>
+    )
+  }
+
   return (
     <div className="h-full flex flex-col bg-transparent text-zinc-100">
-      {/* Action toolbar + 7 color tag filter dots */}
-      <div className="px-4 pt-3.5 pb-3 flex items-center justify-between gap-3 border-b border-white/[0.06]">
+      {/* Action toolbar + Search + 7 color tag filter dots */}
+      <div className="px-4 pt-3.5 pb-3 flex items-center justify-between gap-3 border-b border-white/[0.06] flex-wrap">
         <div className="flex items-center gap-2">
           <button
             onClick={onOpenImport}
@@ -152,32 +265,54 @@ export const HostsView: React.FC<HostsViewProps> = ({
           </button>
         </div>
 
-        {/* 7 Color tag filter dots */}
-        <div className="flex items-center gap-2">
-          {selectedColor && (
-            <button
-              onClick={() => setSelectedColor(null)}
-              className="text-[11px] text-zinc-300 hover:text-white px-2 py-0.5 rounded-md bg-white/[0.08] hover:bg-white/[0.14] transition-colors mr-1"
-            >
-              全部
-            </button>
-          )}
-          {COLOR_TAGS.map((tag) => {
-            const active = selectedColor === tag.id
-            return (
+        {/* Instant Search + Color tag filter dots */}
+        <div className="flex items-center gap-3">
+          <div className="h-8 w-52 sm:w-60 px-2.5 rounded-lg bg-black/35 border border-white/[0.10] focus-within:border-white/30 flex items-center gap-1.5 transition-colors">
+            <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索名称 / IP / 用户名..."
+              className="flex-1 min-w-0 bg-transparent text-[12px] text-white placeholder:text-zinc-500 focus:outline-none"
+            />
+            {searchQuery && (
               <button
-                key={tag.id}
-                onClick={() => setSelectedColor(active ? null : tag.id)}
-                title={`按${tag.label}色标签筛选`}
-                className={`w-3.5 h-3.5 rounded-full transition-transform ${
-                  active
-                    ? 'scale-125 ring-2 ring-white ring-offset-2 ring-offset-black'
-                    : 'opacity-85 hover:opacity-100 hover:scale-110'
-                }`}
-                style={{ backgroundColor: tag.hex }}
-              />
-            )
-          })}
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="text-zinc-400 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {selectedColor && (
+              <button
+                onClick={() => setSelectedColor(null)}
+                className="text-[11px] text-zinc-300 hover:text-white px-2 py-0.5 rounded-md bg-white/[0.08] hover:bg-white/[0.14] transition-colors mr-1"
+              >
+                全部
+              </button>
+            )}
+            {COLOR_TAGS.map((tag) => {
+              const active = selectedColor === tag.id
+              return (
+                <button
+                  key={tag.id}
+                  onClick={() => setSelectedColor(active ? null : tag.id)}
+                  title={`按${tag.label}色标签筛选`}
+                  className={`w-3.5 h-3.5 rounded-full transition-transform ${
+                    active
+                      ? 'scale-125 ring-2 ring-white ring-offset-2 ring-offset-black'
+                      : 'opacity-85 hover:opacity-100 hover:scale-110'
+                  }`}
+                  style={{ backgroundColor: tag.hex }}
+                />
+              )
+            })}
+          </div>
         </div>
       </div>
 
@@ -212,7 +347,6 @@ export const HostsView: React.FC<HostsViewProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto space-y-1.5 pr-0.5">
-            {/* All hosts virtual group (borderless, 30% dark-gray selected state) */}
             <button
               onClick={() => setSelectedGroupId('all')}
               className={`w-full px-3 py-2.5 rounded-xl flex items-center gap-3 text-left transition-colors ${
@@ -237,7 +371,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
             {sortedGroups.map((g) => {
               const active = selectedGroupId === g.id
-              const count = hosts.filter((h) => h.groupId === g.id).length
+              const count = groupCounts[g.id] || 0
               return (
                 <div
                   key={g.id}
@@ -292,11 +426,38 @@ export const HostsView: React.FC<HostsViewProps> = ({
 
         {/* Hosts Column */}
         <div className="flex-1 min-w-0 flex flex-col px-5 py-3">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex items-center justify-between mb-3 gap-2">
             <span className="text-[13px] font-semibold text-zinc-200">
               主机 ({filteredHosts.length})
             </span>
             <div className="flex items-center gap-1.5">
+              {filteredHosts.length >= 2 &&
+                filteredHosts.length <= 24 &&
+                onConnectHostsBatch && (
+                  <button
+                    onClick={() => onConnectHostsBatch(filteredHosts)}
+                    title={`一键并发打开当前列表全部 ${filteredHosts.length} 台 SSH 会话`}
+                    className="h-7 px-2.5 rounded-md bg-white/[0.06] hover:bg-white/[0.13] border border-white/[0.10] text-[11.5px] text-zinc-200 flex items-center gap-1.5 transition-colors"
+                  >
+                    <Layers className="w-3.5 h-3.5 text-sky-400" />
+                    <span>批量连接 ({filteredHosts.length})</span>
+                  </button>
+                )}
+              {filteredHosts.length > 0 && (
+                <button
+                  onClick={handlePingFiltered}
+                  disabled={pingingAll}
+                  title="并发检测当前列表全部主机的 TCP 延迟"
+                  className="h-7 px-2.5 rounded-md bg-white/[0.06] hover:bg-white/[0.13] border border-white/[0.10] disabled:opacity-50 text-[11.5px] text-zinc-200 flex items-center gap-1.5 transition-colors"
+                >
+                  {pingingAll ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00F5A0]" />
+                  ) : (
+                    <Activity className="w-3.5 h-3.5 text-[#00F5A0]" />
+                  )}
+                  <span>测速</span>
+                </button>
+              )}
               <button
                 onClick={() => setHostSortAsc((v) => !v)}
                 title="排序主机"
@@ -326,7 +487,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
               <p className="text-[13px] text-zinc-400">
                 {hosts.length === 0
                   ? '暂无主机，点击「新建 SSH」或「导入」快速开始'
-                  : '当前筛选条件下没有匹配的主机'}
+                  : '当前筛选或搜索条件下没有匹配的主机'}
               </p>
               <div className="flex items-center gap-2">
                 <button
@@ -376,9 +537,10 @@ export const HostsView: React.FC<HostsViewProps> = ({
                         <span className="text-[14px] font-medium text-zinc-100 truncate">
                           {h.name}
                         </span>
-                        <span className="px-1.5 py-0.5 rounded-md bg-white/[0.09] border border-white/[0.14] text-[10px] font-semibold text-zinc-200 tracking-wider leading-none">
+                        <span className="px-1.5 py-0.5 rounded-md bg-white/[0.09] border border-white/[0.14] text-[10px] font-semibold text-zinc-200 tracking-wider leading-none shrink-0">
                           SSH
                         </span>
+                        {renderPingBadge(h)}
                       </div>
                       <div className="text-[12px] text-zinc-400 truncate mt-0.5 font-mono">
                         {h.username}@{h.host}:{h.port}
@@ -436,7 +598,7 @@ export const HostsView: React.FC<HostsViewProps> = ({
         </div>
       </div>
 
-      {/* Group Create/Rename Modal (30% opacity monochrome frosted glass + ParticleDissolve) */}
+      {/* Group Create/Rename Modal */}
       {groupModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"

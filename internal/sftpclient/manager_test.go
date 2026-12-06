@@ -263,3 +263,55 @@ func TestSFTPServerToServerTransferBusyGuardAndCancel(t *testing.T) {
 		t.Fatalf("expected ErrTransferCancelled & Cancelled progress flag, got err=%v sawCancelled=%v", err, sawCancelled)
 	}
 }
+
+func TestSFTPDeleteWithProgressRecursiveAndCancel(t *testing.T) {
+	mgr := NewManager()
+	t.Cleanup(mgr.CloseAll)
+
+	sshCli := startLocalTestSFTPServer(t)
+	if _, err := mgr.OpenWithSSHClient("del_sess", sshCli); err != nil {
+		t.Fatalf("OpenWithSSHClient: %v", err)
+	}
+
+	root := filepath.ToSlash(t.TempDir())
+	targetDir := filepath.Join(root, "big_folder")
+	for d := 0; d < 3; d++ {
+		sub := filepath.Join(targetDir, filepath.FromSlash("sub_"+string(rune('a'+d))))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		for f := 0; f < 5; f++ {
+			fp := filepath.Join(sub, "file_"+string(rune('0'+f))+".txt")
+			if err := os.WriteFile(fp, []byte("data"), 0o644); err != nil {
+				t.Fatalf("write file: %v", err)
+			}
+		}
+	}
+
+	var sawStart, sawDone bool
+	var lastPct float64
+	deletedCount, err := mgr.DeleteWithProgress(
+		context.Background(),
+		"del_sess",
+		filepath.ToSlash(targetDir),
+		func(p model.TransferProgress) {
+			if p.Direction != "delete" {
+				t.Errorf("expected direction=delete, got %q", p.Direction)
+			}
+			if !p.Done {
+				sawStart = true
+			} else {
+				sawDone = true
+				lastPct = p.Percent
+			}
+		},
+	)
+	// 15 files + 3 subdirs + 1 root dir = 19 items
+	if err != nil || deletedCount != 19 || !sawStart || !sawDone || lastPct != 100 {
+		t.Fatalf("DeleteWithProgress unexpected result: deleted=%d sawStart=%v sawDone=%v pct=%.1f err=%v",
+			deletedCount, sawStart, sawDone, lastPct, err)
+	}
+	if _, statErr := os.Stat(targetDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected targetDir removed, statErr=%v", statErr)
+	}
+}

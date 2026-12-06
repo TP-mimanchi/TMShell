@@ -36,6 +36,23 @@ export interface HostConfig {
   lastConnectedAt: number
 }
 
+export interface CommandSnippet {
+  id: string
+  title: string
+  command: string
+  category: string
+  autoEnter: boolean
+  sortOrder: number
+  createdAt: number
+}
+
+export interface HostPingResult {
+  hostId: string
+  reachable: boolean
+  latencyMs: number
+  error?: string
+}
+
 export type TerminalThemeId =
   | 'cyber'
   | 'dark'
@@ -46,6 +63,8 @@ export type TerminalThemeId =
 
 export type PromptStyleId = 'hacker' | 'minimal' | 'native'
 export type GlassEffectMode = 'all' | 'sidebar' | 'off'
+export type RendererMode = 'auto' | 'webgl' | 'canvas' | 'dom'
+export type SplitLayoutMode = 'single' | 'split-2' | 'grid-4'
 
 export interface AppSettings {
   // Terminal appearance & interaction
@@ -63,6 +82,7 @@ export interface AppSettings {
   sidebarOpacity: number
   mainOpacity: number
   terminalTranslucent: boolean
+  rendererMode: RendererMode
   scrollback: number
   copyOnSelect: boolean
   rightClickPaste: boolean
@@ -109,7 +129,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sidebarOpacity: 58,
   mainOpacity: 72,
   terminalTranslucent: true,
-  scrollback: 10000,
+  rendererMode: 'auto',
+  scrollback: 5000,
   copyOnSelect: false,
   rightClickPaste: true,
   macOptionIsMeta: true,
@@ -135,7 +156,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sftpSortBy: 'name',
   sftpSortOrder: 'asc',
   sftpPreserveMtime: true,
-  sftpBufferSizeKB: 64,
+  sftpBufferSizeKB: 128,
 }
 
 export interface SFTPFileInfo {
@@ -159,7 +180,7 @@ export interface ImportedHost {
 export interface TransferProgress {
   sessionId: string
   filename: string
-  direction: 'upload' | 'download' | 'transfer'
+  direction: 'upload' | 'download' | 'transfer' | 'delete'
   transferred: number
   total: number
   percent: number
@@ -180,6 +201,8 @@ export interface ServerMetrics {
   diskTotalGB: number
   diskPercent: number
   diskMount: string
+  latencyMs: number
+  loadAvg?: string
 }
 
 export interface TerminalTab {

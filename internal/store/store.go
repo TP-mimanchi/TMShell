@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -35,17 +36,22 @@ func MaskHostSecrets(h model.HostConfig) model.HostConfig {
 }
 
 type persistedData struct {
-	Groups   []model.HostGroup  `json:"groups"`
-	Hosts    []model.HostConfig `json:"hosts"`
-	Settings model.AppSettings  `json:"settings"`
+	Groups         []model.HostGroup      `json:"groups"`
+	Hosts          []model.HostConfig     `json:"hosts"`
+	Snippets       []model.CommandSnippet `json:"snippets,omitempty"`
+	SnippetsSeeded bool                   `json:"snippetsSeeded,omitempty"`
+	Settings       model.AppSettings      `json:"settings"`
 }
 
 type Store struct {
-	mu     sync.RWMutex
-	dir    string
-	dataFP string
-	key    []byte
-	data   persistedData
+	mu          sync.RWMutex
+	dir         string
+	dataFP      string
+	key         []byte
+	gcm         cipher.AEAD
+	data        persistedData
+	touchTimer  *time.Timer
+	touchDirty  bool
 }
 
 func New() (*Store, error) {
@@ -65,15 +71,26 @@ func New() (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Store{
 		dir:    appDir,
 		dataFP: filepath.Join(appDir, "data.json"),
 		key:    key,
+		gcm:    gcm,
 		data: persistedData{
-			Groups:   []model.HostGroup{},
-			Hosts:    []model.HostConfig{},
-			Settings: model.DefaultSettings(),
+			Groups:         []model.HostGroup{},
+			Hosts:          []model.HostConfig{},
+			Snippets:       model.DefaultSnippets(),
+			SnippetsSeeded: true,
+			Settings:       model.DefaultSettings(),
 		},
 	}
 
@@ -117,19 +134,11 @@ func (s *Store) encrypt(plaintext string) (string, error) {
 	if plaintext == "" || strings.HasPrefix(plaintext, encPrefix) {
 		return plaintext, nil
 	}
-	block, err := aes.NewCipher(s.key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	nonce := make([]byte, gcm.NonceSize())
+	nonce := make([]byte, s.gcm.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return "", err
 	}
-	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	sealed := s.gcm.Seal(nonce, nonce, []byte(plaintext), nil)
 	return encPrefix + base64.StdEncoding.EncodeToString(sealed), nil
 }
 
@@ -141,19 +150,11 @@ func (s *Store) decrypt(ciphertext string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	block, err := aes.NewCipher(s.key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-	nonceSize := gcm.NonceSize()
+	nonceSize := s.gcm.NonceSize()
 	if len(raw) < nonceSize {
 		return "", errors.New("invalid ciphertext")
 	}
-	plain, err := gcm.Open(nil, raw[:nonceSize], raw[nonceSize:], nil)
+	plain, err := s.gcm.Open(nil, raw[:nonceSize], raw[nonceSize:], nil)
 	if err != nil {
 		return "", err
 	}
@@ -198,6 +199,11 @@ func normalizeSettings(s model.AppSettings) model.AppSettings {
 	}
 	if s.MainOpacity < 20 || s.MainOpacity > 100 {
 		s.MainOpacity = def.MainOpacity
+	}
+	switch s.RendererMode {
+	case "auto", "webgl", "canvas", "dom":
+	default:
+		s.RendererMode = def.RendererMode
 	}
 	if s.Scrollback < 500 || s.Scrollback > 100000 {
 		s.Scrollback = def.Scrollback
@@ -249,7 +255,6 @@ func (s *Store) load() error {
 		}
 		return err
 	}
-	// Pre-populate with defaults so newly added fields get proper defaults on upgrade
 	loaded := persistedData{
 		Groups:   []model.HostGroup{},
 		Hosts:    []model.HostConfig{},
@@ -263,6 +268,12 @@ func (s *Store) load() error {
 	}
 	if loaded.Hosts == nil {
 		loaded.Hosts = []model.HostConfig{}
+	}
+	if !loaded.SnippetsSeeded && len(loaded.Snippets) == 0 {
+		loaded.Snippets = model.DefaultSnippets()
+		loaded.SnippetsSeeded = true
+	} else if loaded.Snippets == nil {
+		loaded.Snippets = []model.CommandSnippet{}
 	}
 	loaded.Settings = normalizeSettings(loaded.Settings)
 
@@ -280,10 +291,17 @@ func (s *Store) load() error {
 }
 
 func (s *Store) saveLocked() error {
+	s.touchDirty = false
+	if s.touchTimer != nil {
+		s.touchTimer.Stop()
+		s.touchTimer = nil
+	}
 	toWrite := persistedData{
-		Groups:   s.data.Groups,
-		Hosts:    make([]model.HostConfig, len(s.data.Hosts)),
-		Settings: s.data.Settings,
+		Groups:         s.data.Groups,
+		Hosts:          make([]model.HostConfig, len(s.data.Hosts)),
+		Snippets:       s.data.Snippets,
+		SnippetsSeeded: true,
+		Settings:       s.data.Settings,
 	}
 	for i, h := range s.data.Hosts {
 		cp := h
@@ -304,6 +322,15 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	return os.Rename(tmp, s.dataFP)
+}
+
+// Flush persists any pending debounced timestamp updates before shutdown.
+func (s *Store) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.touchDirty {
+		_ = s.saveLocked()
+	}
 }
 
 func newID(prefix string) string {
@@ -488,13 +515,24 @@ func (s *Store) SaveHost(h model.HostConfig) (model.HostConfig, error) {
 	return h, s.saveLocked()
 }
 
+// TouchHostConnected updates LastConnectedAt in memory immediately and coalesces
+// disk persistence so opening 10+ SSH tabs concurrently never stalls on disk I/O.
 func (s *Store) TouchHostConnected(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.data.Hosts {
 		if s.data.Hosts[i].ID == id {
 			s.data.Hosts[i].LastConnectedAt = time.Now().UnixMilli()
-			_ = s.saveLocked()
+			s.touchDirty = true
+			if s.touchTimer == nil {
+				s.touchTimer = time.AfterFunc(800*time.Millisecond, func() {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					if s.touchDirty {
+						_ = s.saveLocked()
+					}
+				})
+			}
 			return
 		}
 	}
@@ -511,6 +549,76 @@ func (s *Store) DeleteHost(id string) error {
 		}
 	}
 	s.data.Hosts = next
+	return s.saveLocked()
+}
+
+// --- Command Snippets ---
+
+func (s *Store) ListSnippets() []model.CommandSnippet {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]model.CommandSnippet, len(s.data.Snippets))
+	copy(out, s.data.Snippets)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		return out[i].CreatedAt < out[j].CreatedAt
+	})
+	return out
+}
+
+func (s *Store) SaveSnippet(sn model.CommandSnippet) (model.CommandSnippet, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sn.Title = strings.TrimSpace(sn.Title)
+	sn.Command = strings.TrimSpace(sn.Command)
+	sn.Category = strings.TrimSpace(sn.Category)
+	if sn.Title == "" {
+		return sn, errors.New("命令名称不能为空")
+	}
+	if sn.Command == "" {
+		return sn, errors.New("命令内容不能为空")
+	}
+	if sn.Category == "" {
+		sn.Category = "通用"
+	}
+
+	if sn.ID == "" {
+		sn.ID = newID("snip")
+		sn.CreatedAt = time.Now().UnixMilli()
+		sn.SortOrder = len(s.data.Snippets)
+		s.data.Snippets = append(s.data.Snippets, sn)
+	} else {
+		found := false
+		for i := range s.data.Snippets {
+			if s.data.Snippets[i].ID == sn.ID {
+				sn.CreatedAt = s.data.Snippets[i].CreatedAt
+				s.data.Snippets[i] = sn
+				found = true
+				break
+			}
+		}
+		if !found {
+			sn.CreatedAt = time.Now().UnixMilli()
+			s.data.Snippets = append(s.data.Snippets, sn)
+		}
+	}
+	return sn, s.saveLocked()
+}
+
+func (s *Store) DeleteSnippet(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	next := make([]model.CommandSnippet, 0, len(s.data.Snippets))
+	for _, sn := range s.data.Snippets {
+		if sn.ID != id {
+			next = append(next, sn)
+		}
+	}
+	s.data.Snippets = next
 	return s.saveLocked()
 }
 
@@ -542,9 +650,11 @@ func (s *Store) ExportJSON() (string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	safe := persistedData{
-		Groups:   s.data.Groups,
-		Hosts:    make([]model.HostConfig, len(s.data.Hosts)),
-		Settings: s.data.Settings,
+		Groups:         s.data.Groups,
+		Hosts:          make([]model.HostConfig, len(s.data.Hosts)),
+		Snippets:       s.data.Snippets,
+		SnippetsSeeded: true,
+		Settings:       s.data.Settings,
 	}
 	for i, h := range s.data.Hosts {
 		cp := h

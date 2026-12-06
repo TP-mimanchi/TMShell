@@ -126,8 +126,6 @@ type InputModalState = {
 type DeleteModalState = {
   item: SFTPFileInfo
   dissolving: boolean
-  submitting: boolean
-  error: string
 }
 
 type ContextMenuState = {
@@ -204,10 +202,15 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
     paneSide && activeDrag && activeDrag.sourceSide !== paneSide,
   )
 
+  const showHiddenRef = useRef(showHidden)
+  showHiddenRef.current = showHidden
+
   const loadDir = useCallback(
-    async (targetPath: string, hidden = showHidden) => {
-      setLoading(true)
-      setError('')
+    async (targetPath: string, hidden = showHidden, silent = false) => {
+      if (!silent) {
+        setLoading(true)
+        setError('')
+      }
       try {
         const list = await api.listSFTPDir(sessionId, targetPath, hidden)
         setEntries(list || [])
@@ -215,9 +218,13 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
         setPathInput(targetPath)
         onCwdChange?.(targetPath)
       } catch (err: any) {
-        setError(String(err?.message || err))
+        if (!silent) {
+          setError(String(err?.message || err))
+        }
       } finally {
-        setLoading(false)
+        if (!silent) {
+          setLoading(false)
+        }
       }
     },
     [sessionId, showHidden, onCwdChange],
@@ -258,8 +265,11 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
       setProgress(p)
       if (p.done) {
         setCancellingTransfer(false)
-        if (p.cancelled && (p.direction === 'upload' || p.direction === 'transfer')) {
-          loadDir(cwdRef.current)
+        if (
+          p.direction === 'delete' ||
+          (p.cancelled && (p.direction === 'upload' || p.direction === 'transfer'))
+        ) {
+          loadDir(cwdRef.current, showHiddenRef.current, true)
         }
         progressTimerRef.current = window.setTimeout(
           () => {
@@ -289,15 +299,20 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
     }
   }, [])
 
-  // Close context menu on Escape
+  // Close context menu or delete modal on Escape
   useEffect(() => {
-    if (!contextMenu) return
+    if (!contextMenu && (!deleteModal || deleteModal.dissolving)) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setContextMenu(null)
+      if (e.key === 'Escape') {
+        if (contextMenu) setContextMenu(null)
+        if (deleteModal && !deleteModal.dissolving) {
+          setDeleteModal((prev) => (prev ? { ...prev, dissolving: true } : null))
+        }
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [contextMenu])
+  }, [contextMenu, deleteModal])
 
   const sortedEntries = useMemo(() => {
     const arr = [...entries]
@@ -406,8 +421,6 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
     setDeleteModal({
       item,
       dissolving: false,
-      submitting: false,
-      error: '',
     })
   }
 
@@ -459,24 +472,49 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
     }
   }
 
-  const handleConfirmDelete = async () => {
-    if (!deleteModal || deleteModal.submitting || deleteModal.dissolving) return
-    setDeleteModal((prev) =>
-      prev ? { ...prev, submitting: true, error: '' } : null,
-    )
-    try {
-      await api.sftpDelete(sessionId, deleteModal.item.path)
-      await loadDir(cwd)
-      setDeleteModal((prev) =>
-        prev ? { ...prev, submitting: false, dissolving: true } : null,
-      )
-    } catch (err: any) {
-      setDeleteModal((prev) =>
-        prev
-          ? { ...prev, submitting: false, error: String(err?.message || err) }
-          : null,
-      )
+  const handleConfirmDelete = () => {
+    if (!deleteModal || deleteModal.dissolving) return
+    const targetItem = deleteModal.item
+
+    // 1. Immediately dissolve confirmation dialog & unblock pointer events so user can keep working
+    setDeleteModal((prev) => (prev ? { ...prev, dissolving: true } : null))
+
+    // 2. Optimistically hide the item in current file list and show bottom floating progress bar
+    setEntries((prev) => prev.filter((e) => e.path !== targetItem.path))
+    if (progressTimerRef.current !== null) {
+      window.clearTimeout(progressTimerRef.current)
+      progressTimerRef.current = null
     }
+    setCancellingTransfer(false)
+    setProgressDissolving(false)
+    setProgress({
+      sessionId,
+      filename:
+        targetItem.isDir && !targetItem.isSymlink
+          ? `${targetItem.name}/`
+          : targetItem.name,
+      direction: 'delete',
+      transferred: 0,
+      total: 0,
+      percent: 0,
+      speedBps: 0,
+      done: false,
+    })
+
+    // 3. Execute cancellable deletion in background (progress streamed via sftp:progress)
+    api
+      .sftpDelete(sessionId, targetItem.path)
+      .then(() => {
+        loadDir(cwdRef.current, showHiddenRef.current, true)
+      })
+      .catch((err: any) => {
+        const msg = String(err?.message || err)
+        setProgress((cur) =>
+          cur && cur.direction === 'delete' && !cur.done ? null : cur,
+        )
+        onNotify?.(`删除失败：${msg}`, 'error')
+        loadDir(cwdRef.current, showHiddenRef.current, true)
+      })
   }
 
   const handleCopyText = async (text: string, label: string) => {
@@ -1018,6 +1056,8 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
                     <X className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                   ) : progress.done && !progress.error ? (
                     <CheckCircle2 className="w-3.5 h-3.5 text-white shrink-0" />
+                  ) : progress.direction === 'delete' ? (
+                    <Trash2 className="w-3.5 h-3.5 text-rose-300 shrink-0" />
                   ) : progress.direction === 'transfer' ? (
                     <ArrowRightLeft className="w-3.5 h-3.5 text-zinc-200 shrink-0" />
                   ) : progress.direction === 'upload' ? (
@@ -1042,17 +1082,25 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
                     {progress.cancelled
                       ? '已取消'
                       : progress.done && !progress.error
-                        ? '完成'
+                        ? progress.direction === 'delete'
+                          ? '已删除'
+                          : '完成'
                         : cancellingTransfer
                           ? '取消中...'
-                          : formatSpeed(progress.speedBps)}
+                          : progress.direction === 'delete'
+                            ? progress.total === 0
+                              ? '扫描目录...'
+                              : progress.speedBps > 0
+                                ? `${Math.max(1, Math.round(progress.speedBps))} 项/s`
+                                : '删除中...'
+                            : formatSpeed(progress.speedBps)}
                   </span>
                   {!progress.done && (
                     <button
                       type="button"
                       disabled={cancellingTransfer}
                       onClick={handleCancelTransfer}
-                      title="取消传输"
+                      title={progress.direction === 'delete' ? '取消删除' : '取消传输'}
                       className="w-4 h-4 rounded-md bg-white/[0.09] hover:bg-rose-500/35 border border-white/[0.12] hover:border-rose-400/40 text-zinc-300 hover:text-white disabled:opacity-40 flex items-center justify-center transition-colors"
                     >
                       <X className="w-2.5 h-2.5" />
@@ -1098,6 +1146,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
               backgroundColor: inputModal.dissolving
                 ? 'rgba(0, 0, 0, 0)'
                 : 'rgba(0, 0, 0, 0.48)',
+              pointerEvents: inputModal.dissolving ? 'none' : 'auto',
               transition: 'background-color 350ms ease',
             }}
             onContextMenu={(e) => e.preventDefault()}
@@ -1198,7 +1247,15 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
               backgroundColor: deleteModal.dissolving
                 ? 'rgba(0, 0, 0, 0)'
                 : 'rgba(0, 0, 0, 0.48)',
+              pointerEvents: deleteModal.dissolving ? 'none' : 'auto',
               transition: 'background-color 350ms ease',
+            }}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !deleteModal.dissolving) {
+                setDeleteModal((prev) =>
+                  prev ? { ...prev, dissolving: true } : null,
+                )
+              }
             }}
             onContextMenu={(e) => e.preventDefault()}
           >
@@ -1206,7 +1263,7 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
               dissolving={deleteModal.dissolving}
               onComplete={() => setDeleteModal(null)}
               palette={DELETE_PALETTE}
-              durationMs={780}
+              durationMs={420}
               className="w-full max-w-[340px]"
             >
               <div
@@ -1245,22 +1302,15 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
                     </p>
                     {deleteModal.item.isDir && !deleteModal.item.isSymlink && (
                       <p className="mt-1.5 text-[11px] text-zinc-400">
-                        该目录及子内容将被递归删除，无法恢复。
+                        将在后台递归删除并在底部显示实时进度，可随时取消。
                       </p>
                     )}
                   </div>
                 </div>
 
-                {deleteModal.error && (
-                  <div className="mt-3 px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-400/25 text-rose-200 text-[11.5px]">
-                    删除失败：{deleteModal.error}
-                  </div>
-                )}
-
                 <div className="mt-4 flex justify-end gap-2">
                   <button
                     type="button"
-                    disabled={deleteModal.submitting}
                     onClick={() =>
                       setDeleteModal((prev) =>
                         prev ? { ...prev, dissolving: true } : null,
@@ -1272,11 +1322,10 @@ export const SftpPanel: React.FC<SftpPanelProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={deleteModal.submitting}
                     onClick={handleConfirmDelete}
-                    className="px-4 py-1.5 rounded-lg bg-rose-500/90 hover:bg-rose-500 disabled:opacity-50 text-white text-[12px] font-medium transition-colors"
+                    className="px-4 py-1.5 rounded-lg bg-rose-500/90 hover:bg-rose-500 text-white text-[12px] font-medium transition-colors"
                   >
-                    {deleteModal.submitting ? '删除中...' : '确认删除'}
+                    确认删除
                   </button>
                 </div>
               </div>

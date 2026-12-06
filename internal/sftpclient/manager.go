@@ -21,7 +21,7 @@ import (
 
 var (
 	ErrTransferCancelled = errors.New("transfer cancelled")
-	ErrTransferBusy      = errors.New("当前窗口已有正在进行的传输任务，请等待完成或先取消")
+	ErrTransferBusy      = errors.New("当前窗口已有正在进行的传输或删除任务，请等待完成或先取消")
 )
 
 type ProgressCallback func(p model.TransferProgress)
@@ -106,7 +106,12 @@ func (m *Manager) OpenWithSSHClient(sessionID string, client *ssh.Client) (strin
 		_ = m.Close(sessionID)
 	}
 
-	sc, err := sftp.NewClient(client)
+	sc, err := sftp.NewClient(
+		client,
+		sftp.UseConcurrentWrites(true),
+		sftp.UseConcurrentReads(true),
+		sftp.MaxPacket(32768),
+	)
 	if err != nil {
 		return "", fmt.Errorf("打开 SFTP 子系统失败: %w", err)
 	}
@@ -127,7 +132,12 @@ func (m *Manager) OpenWithSSHClient(sessionID string, client *ssh.Client) (strin
 func (m *Manager) OpenStandalone(sessionID string, client *ssh.Client) (string, error) {
 	_ = m.Close(sessionID)
 
-	sc, err := sftp.NewClient(client)
+	sc, err := sftp.NewClient(
+		client,
+		sftp.UseConcurrentWrites(true),
+		sftp.UseConcurrentReads(true),
+		sftp.MaxPacket(32768),
+	)
 	if err != nil {
 		_ = client.Close()
 		return "", fmt.Errorf("打开 SFTP 子系统失败: %w", err)
@@ -174,6 +184,7 @@ func (m *Manager) ListDir(sessionID, remotePath string, showHidden bool) ([]mode
 	}
 
 	result := make([]model.SFTPFileInfo, 0, len(entries))
+	var symlinkIdxs []int
 	for _, entry := range entries {
 		name := entry.Name()
 		if !showHidden && strings.HasPrefix(name, ".") {
@@ -182,10 +193,9 @@ func (m *Manager) ListDir(sessionID, remotePath string, showHidden bool) ([]mode
 		fullPath := path.Join(remotePath, name)
 		isSymlink := entry.Mode()&os.ModeSymlink != 0
 		isDir := entry.IsDir()
+		idx := len(result)
 		if isSymlink {
-			if st, serr := sc.Stat(fullPath); serr == nil && st.IsDir() {
-				isDir = true
-			}
+			symlinkIdxs = append(symlinkIdxs, idx)
 		}
 		result = append(result, model.SFTPFileInfo{
 			Name:      name,
@@ -196,6 +206,25 @@ func (m *Manager) ListDir(sessionID, remotePath string, showHidden bool) ([]mode
 			ModTime:   entry.ModTime().UnixMilli(),
 			IsSymlink: isSymlink,
 		})
+	}
+
+	// Resolve symlink directory targets concurrently (bounded to avoid N+1 WAN latency spikes
+	// on directories like /usr/bin or node_modules/.bin with hundreds of symlinks).
+	if len(symlinkIdxs) > 0 && len(symlinkIdxs) <= 64 {
+		sem := make(chan struct{}, 6)
+		var wg sync.WaitGroup
+		for _, rIdx := range symlinkIdxs {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(i int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if st, serr := sc.Stat(result[i].Path); serr == nil && st.IsDir() {
+					result[i].IsDir = true
+				}
+			}(rIdx)
+		}
+		wg.Wait()
 	}
 
 	sort.Slice(result, func(i, j int) bool {
@@ -239,31 +268,332 @@ func (m *Manager) Rename(sessionID, oldPath, newPath string) error {
 }
 
 func (m *Manager) Delete(sessionID, remotePath string) error {
-	sc, err := m.get(sessionID)
-	if err != nil {
-		return err
-	}
-	return removeRecursive(sc, remotePath)
+	_, err := m.DeleteWithProgress(context.Background(), sessionID, remotePath, nil)
+	return err
 }
 
-func removeRecursive(sc *sftp.Client, target string) error {
-	info, err := sc.Lstat(target)
+// DeleteWithProgress deletes a remote file, symlink, or directory tree with real-time
+// TransferProgress updates (Direction: "delete"), bounded concurrency for files, and instant cancellation.
+func (m *Manager) DeleteWithProgress(ctx context.Context, sessionID, remotePath string, onProgress ProgressCallback) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return 0, ErrTransferCancelled
+	}
+	sc, err := m.get(sessionID)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if !info.IsDir() {
-		return sc.Remove(target)
-	}
-	entries, err := sc.ReadDir(target)
+
+	remotePath = path.Clean(remotePath)
+	baseName := path.Base(remotePath)
+
+	info, err := sc.Lstat(remotePath)
 	if err != nil {
-		return err
+		return 0, fmt.Errorf("读取待删除目标失败: %w", err)
 	}
-	for _, e := range entries {
-		if err := removeRecursive(sc, path.Join(target, e.Name())); err != nil {
-			return err
+
+	// Single regular file or symlink (never traverse symlink targets!)
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if onProgress != nil {
+			onProgress(model.TransferProgress{
+				SessionID:   sessionID,
+				Filename:    baseName,
+				Direction:   "delete",
+				Transferred: 0,
+				Total:       1,
+				Percent:     0,
+				FileIndex:   1,
+				FileCount:   1,
+				Done:        false,
+			})
+		}
+		if ctx.Err() != nil {
+			if onProgress != nil {
+				onProgress(model.TransferProgress{
+					SessionID: sessionID, Filename: baseName, Direction: "delete",
+					FileIndex: 1, FileCount: 1, Done: true, Cancelled: true,
+				})
+			}
+			return 0, ErrTransferCancelled
+		}
+		if err := sc.Remove(remotePath); err != nil {
+			if onProgress != nil {
+				onProgress(model.TransferProgress{
+					SessionID: sessionID, Filename: baseName, Direction: "delete",
+					FileIndex: 1, FileCount: 1, Done: true, Error: err.Error(),
+				})
+			}
+			return 0, err
+		}
+		if onProgress != nil {
+			onProgress(model.TransferProgress{
+				SessionID:   sessionID,
+				Filename:    baseName,
+				Direction:   "delete",
+				Transferred: 1,
+				Total:       1,
+				Percent:     100,
+				SpeedBps:    1,
+				FileIndex:   1,
+				FileCount:   1,
+				Done:        true,
+			})
+		}
+		return 1, nil
+	}
+
+	// Directory tree deletion:
+	// 1. Emit immediate 0% scanning state so the bottom floating bar appears right away
+	folderLabel := baseName + "/"
+	startedAt := time.Now()
+	lastScanReport := startedAt
+	if onProgress != nil {
+		onProgress(model.TransferProgress{
+			SessionID: sessionID,
+			Filename:  folderLabel,
+			Direction: "delete",
+			Percent:   0,
+			Done:      false,
+		})
+	}
+
+	var files []string
+	var dirsPostOrder []string
+
+	var scanDir func(cur string) error
+	scanDir = func(cur string) error {
+		if ctx.Err() != nil {
+			return ErrTransferCancelled
+		}
+		entries, rerr := sc.ReadDir(cur)
+		if rerr != nil {
+			return rerr
+		}
+		for _, e := range entries {
+			if ctx.Err() != nil {
+				return ErrTransferCancelled
+			}
+			child := path.Join(cur, e.Name())
+			if e.Mode()&os.ModeSymlink != 0 || !e.IsDir() {
+				files = append(files, child)
+			} else {
+				if err := scanDir(child); err != nil {
+					return err
+				}
+			}
+			if onProgress != nil && time.Since(lastScanReport) >= 150*time.Millisecond {
+				lastScanReport = time.Now()
+				scanned := len(files) + len(dirsPostOrder)
+				onProgress(model.TransferProgress{
+					SessionID: sessionID,
+					Filename:  folderLabel + e.Name(),
+					Direction: "delete",
+					Percent:   0,
+					FileIndex: 0,
+					FileCount: scanned,
+					Done:      false,
+				})
+			}
+		}
+		dirsPostOrder = append(dirsPostOrder, cur)
+		return nil
+	}
+
+	if err := scanDir(remotePath); err != nil {
+		if errors.Is(err, ErrTransferCancelled) {
+			if onProgress != nil {
+				onProgress(model.TransferProgress{
+					SessionID: sessionID, Filename: folderLabel, Direction: "delete",
+					Done: true, Cancelled: true,
+				})
+			}
+			return 0, ErrTransferCancelled
+		}
+		if onProgress != nil {
+			onProgress(model.TransferProgress{
+				SessionID: sessionID, Filename: folderLabel, Direction: "delete",
+				Done: true, Error: err.Error(),
+			})
+		}
+		return 0, err
+	}
+
+	totalItems := len(files) + len(dirsPostOrder)
+	if totalItems <= 0 {
+		totalItems = 1
+	}
+
+	var progMu sync.Mutex
+	deletedItems := 0
+	lastReportAt := time.Time{}
+	var firstErr error
+
+	reportLocked := func(curName string, force bool) {
+		if onProgress == nil {
+			return
+		}
+		now := time.Now()
+		if !force && now.Sub(lastReportAt) < 100*time.Millisecond {
+			return
+		}
+		lastReportAt = now
+		elapsed := now.Sub(startedAt).Seconds()
+		rate := 0.0
+		if elapsed > 0.01 {
+			rate = float64(deletedItems) / elapsed
+		}
+		pct := float64(deletedItems) * 100.0 / float64(totalItems)
+		if pct > 100 {
+			pct = 100
+		}
+		onProgress(model.TransferProgress{
+			SessionID:   sessionID,
+			Filename:    curName,
+			Direction:   "delete",
+			Transferred: int64(deletedItems),
+			Total:       int64(totalItems),
+			Percent:     pct,
+			SpeedBps:    rate,
+			FileIndex:   deletedItems,
+			FileCount:   totalItems,
+			Done:        false,
+		})
+	}
+
+	emitCancelled := func(curName string) {
+		if onProgress == nil {
+			return
+		}
+		progMu.Lock()
+		doneCnt := deletedItems
+		progMu.Unlock()
+		pct := float64(doneCnt) * 100.0 / float64(totalItems)
+		onProgress(model.TransferProgress{
+			SessionID:   sessionID,
+			Filename:    curName,
+			Direction:   "delete",
+			Transferred: int64(doneCnt),
+			Total:       int64(totalItems),
+			Percent:     pct,
+			FileIndex:   doneCnt,
+			FileCount:   totalItems,
+			Done:        true,
+			Cancelled:   true,
+		})
+	}
+
+	// 2. Delete files concurrently (up to 6 workers for fast node_modules / log cleanup)
+	if len(files) > 0 {
+		workerCount := 6
+		if len(files) < workerCount {
+			workerCount = len(files)
+		}
+		jobCh := make(chan string)
+		var wg sync.WaitGroup
+
+		for w := 0; w < workerCount; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for fp := range jobCh {
+					if ctx.Err() != nil {
+						return
+					}
+					rerr := sc.Remove(fp)
+					progMu.Lock()
+					if rerr != nil && firstErr == nil {
+						firstErr = rerr
+					} else if rerr == nil {
+						deletedItems++
+						rel := strings.TrimPrefix(fp, path.Dir(remotePath)+"/")
+						reportLocked(rel, false)
+					}
+					progMu.Unlock()
+				}
+			}()
+		}
+
+		for _, fp := range files {
+			if ctx.Err() != nil {
+				break
+			}
+			progMu.Lock()
+			hasErr := firstErr != nil
+			progMu.Unlock()
+			if hasErr {
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case jobCh <- fp:
+			}
+		}
+		close(jobCh)
+		wg.Wait()
+
+		if ctx.Err() != nil {
+			emitCancelled(folderLabel)
+			return deletedItems, ErrTransferCancelled
+		}
+		if firstErr != nil {
+			if onProgress != nil {
+				onProgress(model.TransferProgress{
+					SessionID: sessionID, Filename: folderLabel, Direction: "delete",
+					Transferred: int64(deletedItems), Total: int64(totalItems),
+					FileIndex: deletedItems, FileCount: totalItems,
+					Done: true, Error: firstErr.Error(),
+				})
+			}
+			return deletedItems, firstErr
 		}
 	}
-	return sc.RemoveDirectory(target)
+
+	// 3. Remove empty directories bottom-up (post-order)
+	for _, d := range dirsPostOrder {
+		if ctx.Err() != nil {
+			emitCancelled(folderLabel)
+			return deletedItems, ErrTransferCancelled
+		}
+		if err := sc.RemoveDirectory(d); err != nil {
+			if onProgress != nil {
+				onProgress(model.TransferProgress{
+					SessionID: sessionID, Filename: path.Base(d) + "/", Direction: "delete",
+					Transferred: int64(deletedItems), Total: int64(totalItems),
+					FileIndex: deletedItems, FileCount: totalItems,
+					Done: true, Error: err.Error(),
+				})
+			}
+			return deletedItems, err
+		}
+		progMu.Lock()
+		deletedItems++
+		rel := strings.TrimPrefix(d, path.Dir(remotePath)+"/") + "/"
+		reportLocked(rel, false)
+		progMu.Unlock()
+	}
+
+	if onProgress != nil {
+		elapsed := time.Since(startedAt).Seconds()
+		rate := 0.0
+		if elapsed > 0.01 {
+			rate = float64(deletedItems) / elapsed
+		}
+		onProgress(model.TransferProgress{
+			SessionID:   sessionID,
+			Filename:    folderLabel,
+			Direction:   "delete",
+			Transferred: int64(totalItems),
+			Total:       int64(totalItems),
+			Percent:     100,
+			SpeedBps:    rate,
+			FileIndex:   totalItems,
+			FileCount:   totalItems,
+			Done:        true,
+		})
+	}
+	return deletedItems, nil
 }
 
 func resolveRemoteConflict(sc *sftp.Client, remoteDir, filename, policy string) (string, bool) {

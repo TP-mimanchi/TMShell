@@ -1,7 +1,9 @@
 import type {
   AppSettings,
+  CommandSnippet,
   HostConfig,
   HostGroup,
+  HostPingResult,
   ImportedHost,
   SFTPFileInfo,
   ServerMetrics,
@@ -16,9 +18,18 @@ interface WailsAppBindings {
   ListHosts(): Promise<HostConfig[]>
   SaveHost(h: HostConfig): Promise<HostConfig>
   DeleteHost(id: string): Promise<void>
+  PingHost(hostId: string): Promise<HostPingResult>
+  PingHosts(hostIds: string[]): Promise<HostPingResult[]>
+
+  ListSnippets(): Promise<CommandSnippet[]>
+  SaveSnippet(sn: CommandSnippet): Promise<CommandSnippet>
+  DeleteSnippet(id: string): Promise<void>
 
   PreviewSSHConfig(): Promise<ImportedHost[]>
   ImportSSHHosts(items: ImportedHost[], groupId: string): Promise<number>
+
+  SetActiveSessions(sessionIds: string[]): Promise<void>
+  BroadcastTerminalInput(sessionIds: string[], data: string): Promise<void>
 
   StartLocalTerminal(sessionId: string, cols: number, rows: number): Promise<void>
   WriteLocalTerminal(sessionId: string, data: string): Promise<void>
@@ -97,11 +108,24 @@ function getApp(): WailsAppBindings {
 function subscribeEvent(
   eventName: string,
   callback: (...data: any[]) => void,
+  exclusive = false,
 ): () => void {
   if (!window.runtime || typeof window.runtime.EventsOnMultiple !== 'function') {
     return () => {}
   }
-  return window.runtime.EventsOnMultiple(eventName, callback, -1)
+  const off = window.runtime.EventsOnMultiple(eventName, callback, -1)
+  return () => {
+    try {
+      off?.()
+      // For per-session unique events (terminal:data:<id>, terminal:exit:<id>),
+      // also purge the event key from Wails' internal JS Map to prevent long-lived memory leaks.
+      if (exclusive && typeof window.runtime?.EventsOff === 'function') {
+        window.runtime.EventsOff(eventName)
+      }
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export const api = {
@@ -112,10 +136,21 @@ export const api = {
   listHosts: () => getApp().ListHosts(),
   saveHost: (h: HostConfig) => getApp().SaveHost(h),
   deleteHost: (id: string) => getApp().DeleteHost(id),
+  pingHost: (hostId: string) => getApp().PingHost(hostId),
+  pingHosts: (hostIds: string[]) => getApp().PingHosts(hostIds),
+
+  listSnippets: () => getApp().ListSnippets(),
+  saveSnippet: (sn: CommandSnippet) => getApp().SaveSnippet(sn),
+  deleteSnippet: (id: string) => getApp().DeleteSnippet(id),
 
   previewSSHConfig: () => getApp().PreviewSSHConfig(),
   importSSHHosts: (items: ImportedHost[], groupId: string) =>
     getApp().ImportSSHHosts(items, groupId),
+
+  setActiveSessions: (sessionIds: string[]) =>
+    getApp().SetActiveSessions ? getApp().SetActiveSessions(sessionIds) : Promise.resolve(),
+  broadcastTerminalInput: (sessionIds: string[], data: string) =>
+    getApp().BroadcastTerminalInput(sessionIds, data),
 
   startLocalTerminal: (sessionId: string, cols: number, rows: number) =>
     getApp().StartLocalTerminal(sessionId, cols, rows),
@@ -206,9 +241,9 @@ export const api = {
   },
 
   onTerminalData: (sessionId: string, cb: (b64: string) => void): (() => void) =>
-    subscribeEvent(`terminal:data:${sessionId}`, cb),
+    subscribeEvent(`terminal:data:${sessionId}`, cb, true),
   onTerminalExit: (sessionId: string, cb: (errMsg: string) => void): (() => void) =>
-    subscribeEvent(`terminal:exit:${sessionId}`, cb),
+    subscribeEvent(`terminal:exit:${sessionId}`, cb, true),
   onSFTPProgress: (cb: (p: TransferProgress) => void): (() => void) =>
-    subscribeEvent('sftp:progress', cb),
+    subscribeEvent('sftp:progress', cb, false),
 }

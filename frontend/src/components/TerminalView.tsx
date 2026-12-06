@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { IDecoration, IMarker, Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import { WebLinksAddon } from '@xterm/addon-web-links'
+import { WebglAddon } from '@xterm/addon-webgl'
+import { CanvasAddon } from '@xterm/addon-canvas'
 import {
+  Activity,
   Check,
   Cpu,
   FolderOpen,
@@ -18,6 +21,8 @@ import {
 } from 'lucide-react'
 import {
   AppSettings,
+  CommandSnippet,
+  RendererMode,
   ServerMetrics,
   TERMINAL_THEMES,
   TerminalTab,
@@ -27,6 +32,7 @@ import {
 import { PROMPT_ICON_SERIES, resolvePromptIcon } from '../promptIcons'
 import { api } from '../api'
 import { SftpPanel } from './SftpPanel'
+import { SnippetsPopover } from './SnippetsPopover'
 
 interface PromptDecorationEntry {
   deco: IDecoration
@@ -36,6 +42,8 @@ interface PromptDecorationEntry {
   el: HTMLElement | null
 }
 
+// Lightweight DOM badge without CSS `filter: drop-shadow(...)` so WebKit never
+// allocates offscreen GPU compositing bitmaps per prompt line across 10+ tabs.
 function renderPromptIconInto(
   el: HTMLElement,
   promptIcon: string | undefined,
@@ -72,6 +80,7 @@ function renderPromptIconInto(
   const img = document.createElement('img')
   img.src = item.src
   img.alt = item.name
+  img.decoding = 'async'
   img.draggable = false
   if (item.wide) {
     img.style.width = `${Math.round(fontSize * 1.95)}px`
@@ -83,15 +92,24 @@ function renderPromptIconInto(
   img.style.objectFit = 'contain'
   img.style.flexShrink = '0'
   img.style.userSelect = 'none'
-  img.style.filter = `drop-shadow(0 0 4px ${item.glow})`
   wrap.appendChild(img)
   el.appendChild(wrap)
 }
 
-interface TerminalViewProps {
+export interface TerminalViewProps {
   tab: TerminalTab
-  active: boolean
+  visible: boolean
+  focused: boolean
+  splitMode?: boolean
+  reconnectToken?: number
+  broadcastActive?: boolean
+  snippets: CommandSnippet[]
   settings: AppSettings
+  onFocusPane: (tabId: string) => void
+  onConnIdChange: (tabId: string, connId: string) => void
+  onBroadcastInput?: (sourceConnId: string, data: string) => void
+  onSaveSnippet: (sn: CommandSnippet) => Promise<void>
+  onDeleteSnippet: (id: string) => Promise<void>
   onUpdateSettings: (next: AppSettings) => void
   onStatusChange: (
     tabId: string,
@@ -130,21 +148,47 @@ function playTerminalBellTone() {
   }
 }
 
-const MAX_PROMPT_DECORATIONS = 400
+// Keep decoration count lean (64 recent prompts) so xterm's per-frame marker walk stays O(1)
+const MAX_PROMPT_DECORATIONS = 64
+const MAX_IN_FLIGHT_WRITES = 2
+const MAX_PENDING_BYTES = 1536 * 1024 // 1.5 MB OOM shield per tab
+const KEEP_TAIL_BYTES = 512 * 1024
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) {
+  const len = bin.length
+  const bytes = new Uint8Array(len)
+  for (let i = 0; i < len; i++) {
     bytes[i] = bin.charCodeAt(i)
   }
   return bytes
 }
 
-export const TerminalView: React.FC<TerminalViewProps> = ({
+function mergeByteChunks(chunks: Uint8Array[], totalLen: number): Uint8Array {
+  if (chunks.length === 1) return chunks[0]
+  const out = new Uint8Array(totalLen)
+  let offset = 0
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], offset)
+    offset += chunks[i].length
+  }
+  return out
+}
+
+const TerminalViewInner: React.FC<TerminalViewProps> = ({
   tab,
-  active,
+  visible,
+  focused,
+  splitMode = false,
+  reconnectToken = 0,
+  broadcastActive = false,
+  snippets,
   settings,
+  onFocusPane,
+  onConnIdChange,
+  onBroadcastInput,
+  onSaveSnippet,
+  onDeleteSnippet,
   onUpdateSettings,
   onStatusChange,
   onNotify,
@@ -153,15 +197,37 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const searchRef = useRef<SearchAddon | null>(null)
+  const webglRef = useRef<WebglAddon | null>(null)
+  const canvasRef = useRef<CanvasAddon | null>(null)
+  const activeRendererKindRef = useRef<'none' | 'webgl' | 'canvas'>('none')
+
   const settingsRef = useRef<AppSettings>(settings)
+  const prevSettingsRef = useRef<AppSettings>(settings)
+  const visibleRef = useRef<boolean>(visible)
+  const broadcastRef = useRef<boolean>(broadcastActive)
+  const onBroadcastRef = useRef(onBroadcastInput)
+  const onConnIdChangeRef = useRef(onConnIdChange)
+
   const connIdRef = useRef<string>('')
   const connSeqRef = useRef<number>(0)
   const reconnectTimerRef = useRef<number | null>(null)
   const unmountedRef = useRef<boolean>(false)
   const decorationsRef = useRef<PromptDecorationEntry[]>([])
   const promptIconSeqRef = useRef<number>(0)
+  const lastDimsRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 })
+
+  // Output write flow-control & background tab coalescing state
+  const pendingChunksRef = useRef<Uint8Array[]>([])
+  const pendingBytesRef = useRef<number>(0)
+  const inFlightWritesRef = useRef<number>(0)
+  const flushRafRef = useRef<number | null>(null)
+  const bgFlushTimerRef = useRef<number | null>(null)
 
   settingsRef.current = settings
+  visibleRef.current = visible
+  broadcastRef.current = broadcastActive
+  onBroadcastRef.current = onBroadcastInput
+  onConnIdChangeRef.current = onConnIdChange
 
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -177,11 +243,13 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const currentThemeObj =
     TERMINAL_THEMES[settings.theme] || TERMINAL_THEMES.cyber
 
+  const isTranslucent = (s: AppSettings) =>
+    Boolean(s.terminalTranslucent && (s.mainOpacity ?? 72) < 100)
+
   const resolveTerminalTheme = (s: AppSettings) => {
     const base =
       TERMINAL_THEMES[s.theme]?.xterm || TERMINAL_THEMES.cyber.xterm
-    const mainOpacity = s.mainOpacity ?? 72
-    if (s.terminalTranslucent && mainOpacity < 100) {
+    if (isTranslucent(s)) {
       return {
         ...base,
         background: 'rgba(0, 0, 0, 0)',
@@ -195,6 +263,226 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     settings.terminalTranslucent && mainOpacity < 100
       ? hexToRgba(currentThemeObj.xterm.background, mainOpacity / 100)
       : currentThemeObj.xterm.background
+
+  // Active-only GPU Renderer Lifecycle:
+  // Attaches WebGL (or Canvas fallback) ONLY when the tab is visible on screen,
+  // and disposes GPU resources immediately when hidden so 10-30+ tabs use near-zero GPU RAM!
+  const syncRenderer = useCallback(
+    (term: Terminal | null, isVis: boolean, mode: RendererMode) => {
+      if (!term || !isVis || mode === 'dom') {
+        if (webglRef.current) {
+          try {
+            webglRef.current.dispose()
+          } catch {
+            // ignore
+          }
+          webglRef.current = null
+        }
+        if (canvasRef.current) {
+          try {
+            canvasRef.current.dispose()
+          } catch {
+            // ignore
+          }
+          canvasRef.current = null
+        }
+        activeRendererKindRef.current = 'none'
+        return
+      }
+
+      const wantWebgl = mode === 'auto' || mode === 'webgl'
+      if (wantWebgl) {
+        if (activeRendererKindRef.current === 'webgl' && webglRef.current) {
+          return
+        }
+        if (canvasRef.current) {
+          try {
+            canvasRef.current.dispose()
+          } catch {
+            // ignore
+          }
+          canvasRef.current = null
+        }
+        try {
+          const wgl = new WebglAddon()
+          wgl.onContextLoss(() => {
+            try {
+              wgl.dispose()
+            } catch {
+              // ignore
+            }
+            if (webglRef.current === wgl) {
+              webglRef.current = null
+              activeRendererKindRef.current = 'none'
+              // Automatically recover with Canvas2D renderer on context eviction
+              if (visibleRef.current && termRef.current) {
+                try {
+                  const cv = new CanvasAddon()
+                  termRef.current.loadAddon(cv)
+                  canvasRef.current = cv
+                  activeRendererKindRef.current = 'canvas'
+                } catch {
+                  // fallback to DOM
+                }
+              }
+            }
+          })
+          term.loadAddon(wgl)
+          webglRef.current = wgl
+          activeRendererKindRef.current = 'webgl'
+          return
+        } catch {
+          // WebGL2 unavailable -> gracefully fall through to CanvasAddon
+          webglRef.current = null
+          activeRendererKindRef.current = 'none'
+        }
+      }
+
+      if (activeRendererKindRef.current === 'canvas' && canvasRef.current) {
+        return
+      }
+      if (webglRef.current) {
+        try {
+          webglRef.current.dispose()
+        } catch {
+          // ignore
+        }
+        webglRef.current = null
+      }
+      try {
+        const cv = new CanvasAddon()
+        term.loadAddon(cv)
+        canvasRef.current = cv
+        activeRendererKindRef.current = 'canvas'
+      } catch {
+        activeRendererKindRef.current = 'none'
+      }
+    },
+    [],
+  )
+
+  const flushPendingWrites = useCallback(() => {
+    if (flushRafRef.current !== null) {
+      window.cancelAnimationFrame(flushRafRef.current)
+      flushRafRef.current = null
+    }
+    if (bgFlushTimerRef.current !== null) {
+      window.clearTimeout(bgFlushTimerRef.current)
+      bgFlushTimerRef.current = null
+    }
+    const term = termRef.current
+    if (!term || pendingBytesRef.current === 0) return
+    if (inFlightWritesRef.current >= MAX_IN_FLIGHT_WRITES) return
+
+    const merged = mergeByteChunks(
+      pendingChunksRef.current,
+      pendingBytesRef.current,
+    )
+    pendingChunksRef.current = []
+    pendingBytesRef.current = 0
+    inFlightWritesRef.current += 1
+
+    term.write(merged, () => {
+      inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1)
+      if (pendingBytesRef.current > 0 && !unmountedRef.current) {
+        if (visibleRef.current) {
+          if (flushRafRef.current === null) {
+            flushRafRef.current = window.requestAnimationFrame(flushPendingWrites)
+          }
+        } else if (bgFlushTimerRef.current === null) {
+          bgFlushTimerRef.current = window.setTimeout(flushPendingWrites, 220)
+        }
+      }
+    })
+  }, [])
+
+  const enqueueOutputBytes = useCallback(
+    (bytes: Uint8Array) => {
+      const term = termRef.current
+      if (!term || bytes.length === 0) return
+
+      // 0ms Interactive Fast-Path: Visible terminal, empty queue, small echo -> write immediately!
+      if (
+        visibleRef.current &&
+        pendingBytesRef.current === 0 &&
+        inFlightWritesRef.current === 0 &&
+        bytes.length <= 4096
+      ) {
+        inFlightWritesRef.current += 1
+        term.write(bytes, () => {
+          inFlightWritesRef.current = Math.max(0, inFlightWritesRef.current - 1)
+          if (pendingBytesRef.current > 0 && !unmountedRef.current) {
+            flushPendingWrites()
+          }
+        })
+        return
+      }
+
+      pendingChunksRef.current.push(bytes)
+      pendingBytesRef.current += bytes.length
+
+      // Memory backpressure shield against runaway output (`yes` / `cat huge.bin`)
+      if (pendingBytesRef.current > MAX_PENDING_BYTES) {
+        const merged = mergeByteChunks(
+          pendingChunksRef.current,
+          pendingBytesRef.current,
+        )
+        const tail = merged.slice(merged.length - KEEP_TAIL_BYTES)
+        pendingChunksRef.current = [tail]
+        pendingBytesRef.current = tail.length
+      }
+
+      if (inFlightWritesRef.current >= MAX_IN_FLIGHT_WRITES) {
+        return
+      }
+
+      if (visibleRef.current) {
+        if (flushRafRef.current === null) {
+          flushRafRef.current = window.requestAnimationFrame(flushPendingWrites)
+        }
+      } else {
+        if (pendingBytesRef.current >= 128 * 1024) {
+          flushPendingWrites()
+        } else if (bgFlushTimerRef.current === null) {
+          bgFlushTimerRef.current = window.setTimeout(flushPendingWrites, 250)
+        }
+      }
+    },
+    [flushPendingWrites],
+  )
+
+  const syncPtyDimensions = useCallback(
+    (force = false) => {
+      const term = termRef.current
+      const fit = fitRef.current
+      const container = containerRef.current
+      if (!term || !fit || !container || !visibleRef.current) return
+      if (container.clientWidth < 24 || container.clientHeight < 24) return
+      try {
+        fit.fit()
+        const cols = term.cols
+        const rows = term.rows
+        const id = connIdRef.current
+        if (!id || cols <= 0 || rows <= 0) return
+        if (
+          !force &&
+          lastDimsRef.current.cols === cols &&
+          lastDimsRef.current.rows === rows
+        ) {
+          return
+        }
+        lastDimsRef.current = { cols, rows }
+        if (tab.kind === 'local') {
+          api.resizeLocalTerminal(id, cols, rows).catch(() => {})
+        } else {
+          api.resizeSSH(id, cols, rows).catch(() => {})
+        }
+      } catch {
+        // ignore layout race
+      }
+    },
+    [tab.kind],
+  )
 
   const clearReconnectTimer = () => {
     if (reconnectTimerRef.current !== null) {
@@ -222,6 +510,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       const connId = `${tab.id}_c${++connSeqRef.current}_${Date.now()}`
       connIdRef.current = connId
+      lastDimsRef.current = { cols: 0, rows: 0 }
+      onConnIdChangeRef.current(tab.id, connId)
 
       setSftpReadyPath(null)
       setSftpSessionId('')
@@ -229,11 +519,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       const offData = api.onTerminalData(connId, (b64) => {
         if (isCancelled() || connIdRef.current !== connId || !b64) return
-        term.write(decodeBase64ToBytes(b64))
+        enqueueOutputBytes(decodeBase64ToBytes(b64))
       })
 
       const offExit = api.onTerminalExit(connId, (errMsg) => {
         if (isCancelled() || connIdRef.current !== connId) return
+        flushPendingWrites()
         if (errMsg) {
           term.writeln(`\r\n\x1b[38;5;221m⌘ TMShell │ 会话已断开: ${errMsg}\x1b[0m`)
         } else {
@@ -254,13 +545,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         }
       })
 
-      try {
-        fit.fit()
-      } catch {
-        // ignore if hidden
+      if (visibleRef.current) {
+        try {
+          fit.fit()
+        } catch {
+          // ignore
+        }
       }
-      const cols = term.cols > 0 ? term.cols : 80
-      const rows = term.rows > 0 ? term.rows : 24
+      const cols = term.cols > 0 ? term.cols : 100
+      const rows = term.rows > 0 ? term.rows : 28
 
       onStatusChange(tab.id, 'connecting')
       if (tab.kind === 'ssh') {
@@ -287,20 +580,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           return
         }
 
+        lastDimsRef.current = { cols, rows }
         onStatusChange(tab.id, 'connected')
-        try {
-          fit.fit()
-          const c = term.cols || cols
-          const r = term.rows || rows
-          if (tab.kind === 'local') {
-            api.resizeLocalTerminal(connId, c, r).catch(() => {})
-          } else {
-            api.resizeSSH(connId, c, r).catch(() => {})
-          }
-        } catch {
-          // ignore
+        syncPtyDimensions(false)
+        if (visibleRef.current) {
+          term.focus()
         }
-        term.focus()
       } catch (err: any) {
         offData()
         offExit()
@@ -315,7 +600,16 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         offExit()
       }
     },
-    [tab.id, tab.kind, tab.hostId, tab.subtitle, onStatusChange],
+    [
+      tab.id,
+      tab.kind,
+      tab.hostId,
+      tab.subtitle,
+      onStatusChange,
+      enqueueOutputBytes,
+      flushPendingWrites,
+      syncPtyDimensions,
+    ],
   )
 
   useEffect(() => {
@@ -325,13 +619,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     unmountedRef.current = false
     let disposed = false
     let cleanupEvents: (() => void) | undefined
+    let resizeRaf: number | null = null
 
     const s = settingsRef.current
+    const translucent = isTranslucent(s)
     const themeObj = resolveTerminalTheme(s)
 
     const term = new Terminal({
       allowProposedApi: true,
-      allowTransparency: true,
+      allowTransparency: translucent,
       fontFamily: s.fontFamily,
       fontSize: s.fontSize,
       lineHeight: s.lineHeight,
@@ -339,7 +635,9 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       cursorStyle: s.cursorStyle,
       cursorBlink: s.cursorBlink ?? true,
       macOptionIsMeta: s.macOptionIsMeta ?? true,
-      scrollback: s.scrollback || 10000,
+      scrollback: s.scrollback || 5000,
+      fastScrollModifier: 'alt',
+      fastScrollSensitivity: 5,
       theme: themeObj,
     })
 
@@ -357,7 +655,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       try {
         const url = new URL(data)
         if (url.pathname) {
-          setOscPath(decodeURIComponent(url.pathname))
+          const decoded = decodeURIComponent(url.pathname)
+          setOscPath((prev) => (prev === decoded ? prev : decoded))
         }
       } catch {
         // ignore
@@ -365,7 +664,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       return false
     })
 
-    // OSC 777;TMS_ICON — anchor a crisp custom icon (or ⌘) at the start of every command prompt
+    // OSC 777;TMS_ICON — anchor custom icon at prompt start (capped at 64 entries)
     term.parser.registerOscHandler(777, (data) => {
       if (data !== 'TMS_ICON') return false
       try {
@@ -373,7 +672,6 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         if (!marker) return true
         const col = term.buffer.active.cursorX
 
-        // Deduplicate if Ctrl+L / clear re-draws on the exact same line & column
         decorationsRef.current = decorationsRef.current.filter((d) => {
           if (d.marker.line === marker.line && d.x === col) {
             d.deco.dispose()
@@ -427,7 +725,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           )
         })
       } catch {
-        // ignore decoration errors if buffer is disposed
+        // ignore
       }
       return true
     })
@@ -451,9 +749,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     fitRef.current = fit
     searchRef.current = search
 
+    syncRenderer(term, visibleRef.current, s.rendererMode || 'auto')
+
     const dataDisposable = term.onData((data) => {
       const id = connIdRef.current
       if (!id) return
+      if (broadcastRef.current && onBroadcastRef.current) {
+        onBroadcastRef.current(id, data)
+        return
+      }
       if (tab.kind === 'local') {
         api.writeLocalTerminal(id, data).catch(() => {})
       } else {
@@ -461,33 +765,27 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       }
     })
 
+    // Coalesce ResizeObserver callbacks per animation frame and skip hidden tabs
     const ro = new ResizeObserver(() => {
-      if (disposed || !fitRef.current || !termRef.current) return
-      const rect = container.getBoundingClientRect()
-      if (rect.width < 20 || rect.height < 20) return
-      try {
-        fitRef.current.fit()
-        const { cols, rows } = termRef.current
-        const id = connIdRef.current
-        if (id && cols > 0 && rows > 0) {
-          if (tab.kind === 'local') {
-            api.resizeLocalTerminal(id, cols, rows).catch(() => {})
-          } else {
-            api.resizeSSH(id, cols, rows).catch(() => {})
-          }
+      if (disposed || !visibleRef.current) return
+      if (resizeRaf !== null) return
+      resizeRaf = window.requestAnimationFrame(() => {
+        resizeRaf = null
+        if (!disposed && visibleRef.current) {
+          syncPtyDimensions(false)
         }
-      } catch {
-        // ignore
-      }
+      })
     })
     ro.observe(container)
 
     const rafId = window.requestAnimationFrame(() => {
       if (disposed) return
-      try {
-        fit.fit()
-      } catch {
-        // ignore
+      if (visibleRef.current) {
+        try {
+          fit.fit()
+        } catch {
+          // ignore
+        }
       }
       startConnection(term, fit, () => disposed).then((off) => {
         if (disposed) {
@@ -502,6 +800,17 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       disposed = true
       unmountedRef.current = true
       window.cancelAnimationFrame(rafId)
+      if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf)
+      if (flushRafRef.current !== null) {
+        window.cancelAnimationFrame(flushRafRef.current)
+        flushRafRef.current = null
+      }
+      if (bgFlushTimerRef.current !== null) {
+        window.clearTimeout(bgFlushTimerRef.current)
+        bgFlushTimerRef.current = null
+      }
+      pendingChunksRef.current = []
+      pendingBytesRef.current = 0
       clearReconnectTimer()
       ro.disconnect()
       dataDisposable.dispose()
@@ -511,6 +820,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       const id = connIdRef.current
       connIdRef.current = ''
+      onConnIdChangeRef.current(tab.id, '')
       if (id) {
         if (tab.kind === 'local') {
           api.closeLocalTerminal(id).catch(() => {})
@@ -525,71 +835,119 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       }
       decorationsRef.current = []
 
+      syncRenderer(null, false, 'dom')
       term.dispose()
       termRef.current = null
       fitRef.current = null
       searchRef.current = null
     }
-  }, [tab.id, tab.kind, startConnection])
+  }, [tab.id, tab.kind, startConnection, syncPtyDimensions, syncRenderer])
 
-  // Apply live settings updates
+  // Selective live settings diffing: never triggers layout reflow on 10+ hidden tabs!
   useEffect(() => {
     const term = termRef.current
+    const prev = prevSettingsRef.current
+    prevSettingsRef.current = settings
     if (!term) return
-    term.options.fontFamily = settings.fontFamily
-    term.options.fontSize = settings.fontSize
-    term.options.lineHeight = settings.lineHeight
-    term.options.letterSpacing = settings.letterSpacing ?? 0
-    term.options.cursorStyle = settings.cursorStyle
-    term.options.cursorBlink = settings.cursorBlink ?? true
-    term.options.macOptionIsMeta = settings.macOptionIsMeta ?? true
-    term.options.scrollback = settings.scrollback || 10000
-    term.options.theme = resolveTerminalTheme(settings)
-    const cyan =
-      TERMINAL_THEMES[settings.theme]?.xterm.cyan ||
-      TERMINAL_THEMES.cyber.xterm.cyan
-    for (const d of decorationsRef.current) {
-      if (d.el) {
-        renderPromptIconInto(
-          d.el,
-          settings.promptIcon,
-          d.index,
-          settings.fontSize,
-          cyan,
-        )
-      }
-    }
-    try {
-      fitRef.current?.fit()
-    } catch {
-      // ignore
-    }
-  }, [settings])
 
-  useEffect(() => {
-    if (!active) return
-    const timer = window.setTimeout(() => {
-      try {
-        fitRef.current?.fit()
-        const id = connIdRef.current
-        const term = termRef.current
-        if (id && term && term.cols > 0 && term.rows > 0) {
-          if (tab.kind === 'local') {
-            api.resizeLocalTerminal(id, term.cols, term.rows).catch(() => {})
-          } else {
-            api.resizeSSH(id, term.cols, term.rows).catch(() => {})
-          }
+    const fontChanged =
+      prev.fontFamily !== settings.fontFamily ||
+      prev.fontSize !== settings.fontSize ||
+      prev.lineHeight !== settings.lineHeight ||
+      prev.letterSpacing !== settings.letterSpacing
+
+    if (fontChanged) {
+      term.options.fontFamily = settings.fontFamily
+      term.options.fontSize = settings.fontSize
+      term.options.lineHeight = settings.lineHeight
+      term.options.letterSpacing = settings.letterSpacing ?? 0
+    }
+
+    if (prev.cursorStyle !== settings.cursorStyle) {
+      term.options.cursorStyle = settings.cursorStyle
+    }
+    if (prev.cursorBlink !== settings.cursorBlink) {
+      term.options.cursorBlink = settings.cursorBlink ?? true
+    }
+    if (prev.macOptionIsMeta !== settings.macOptionIsMeta) {
+      term.options.macOptionIsMeta = settings.macOptionIsMeta ?? true
+    }
+    if (prev.scrollback !== settings.scrollback) {
+      term.options.scrollback = settings.scrollback || 5000
+    }
+
+    const prevTrans = isTranslucent(prev)
+    const nextTrans = isTranslucent(settings)
+    if (prevTrans !== nextTrans) {
+      term.options.allowTransparency = nextTrans
+    }
+    if (
+      prev.theme !== settings.theme ||
+      prevTrans !== nextTrans
+    ) {
+      term.options.theme = resolveTerminalTheme(settings)
+    }
+
+    if (prev.rendererMode !== settings.rendererMode) {
+      syncRenderer(term, visible, settings.rendererMode || 'auto')
+    }
+
+    if (
+      prev.promptIcon !== settings.promptIcon ||
+      prev.fontSize !== settings.fontSize ||
+      prev.theme !== settings.theme
+    ) {
+      const cyan =
+        TERMINAL_THEMES[settings.theme]?.xterm.cyan ||
+        TERMINAL_THEMES.cyber.xterm.cyan
+      for (const d of decorationsRef.current) {
+        if (d.el) {
+          renderPromptIconInto(
+            d.el,
+            settings.promptIcon,
+            d.index,
+            settings.fontSize,
+            cyan,
+          )
         }
-        term?.focus()
-      } catch {
-        // ignore
       }
-    }, 40)
-    return () => window.clearTimeout(timer)
-  }, [active, sftpOpen, tab.kind])
+    }
+
+    if (fontChanged && visible) {
+      syncPtyDimensions(false)
+    }
+  }, [settings, visible, syncPtyDimensions, syncRenderer])
+
+  // Manage GPU renderer attachment/detachment & buffered output flush when visibility changes
+  useEffect(() => {
+    const term = termRef.current
+    syncRenderer(term, visible, settingsRef.current.rendererMode || 'auto')
+    if (!visible) return
+
+    flushPendingWrites()
+    const raf = window.requestAnimationFrame(() => {
+      syncPtyDimensions(false)
+      if (focused) {
+        termRef.current?.focus()
+      }
+    })
+    return () => window.cancelAnimationFrame(raf)
+  }, [visible, focused, sftpOpen, splitMode, flushPendingWrites, syncPtyDimensions, syncRenderer])
+
+  // Support external reconnect trigger (e.g. tab context menu -> Reconnect)
+  const prevReconnectTokenRef = useRef(reconnectToken)
+  useEffect(() => {
+    if (reconnectToken > prevReconnectTokenRef.current) {
+      prevReconnectTokenRef.current = reconnectToken
+      if (termRef.current && fitRef.current) {
+        termRef.current.writeln('\r\n\x1b[38;5;81m⌘ TMShell │ 正在重新连接...\x1b[0m')
+        startConnection(termRef.current, fitRef.current, () => unmountedRef.current)
+      }
+    }
+  }, [reconnectToken, startConnection])
 
   useEffect(() => {
-    if (!active) return
+    if (!visible || !focused) return
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault()
@@ -598,7 +956,21 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [active])
+  }, [visible, focused])
+
+  const sendTextOrCommand = useCallback((text: string, autoEnter: boolean) => {
+    const id = connIdRef.current
+    if (!id || !text) return
+    const payload = autoEnter ? `${text}\r` : text
+    if (broadcastRef.current && onBroadcastRef.current) {
+      onBroadcastRef.current(id, payload)
+    } else if (tab.kind === 'local') {
+      api.writeLocalTerminal(id, payload).catch(() => {})
+    } else {
+      api.writeSSH(id, payload).catch(() => {})
+    }
+    termRef.current?.focus()
+  }, [tab.kind])
 
   const handleContextMenu = async (e: React.MouseEvent) => {
     if (!settings.rightClickPaste) return
@@ -606,7 +978,6 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     try {
       const text = await api.clipboardGetText()
       if (!text || !connIdRef.current || !termRef.current) return
-      // Use xterm's paste() so Bracketed Paste Mode (\x1b[200~...\x1b[201~) protects multiline pastes
       termRef.current.paste(text)
       termRef.current.focus()
     } catch {
@@ -644,14 +1015,14 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     startConnection(termRef.current, fitRef.current, () => unmountedRef.current)
   }
 
-  // Poll live server/local metrics (Disk, Memory, CPU) every 3s while active & connected
+  // Poll live server/local metrics ONLY while visible & connected (4s interval, deduplicated by host on backend)
   useEffect(() => {
-    if (!active || tab.status !== 'connected') return
+    if (!visible || tab.status !== 'connected') return
     let stopped = false
     let inFlight = false
 
     const poll = async () => {
-      if (stopped || inFlight) return
+      if (stopped || inFlight || document.hidden) return
       const id = connIdRef.current
       if (!id) return
       inFlight = true
@@ -660,23 +1031,27 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           tab.kind === 'ssh'
             ? await api.getSSHMetrics(id)
             : await api.getLocalMetrics(id)
-        if (!stopped && res && (res.diskTotalGB > 0 || res.memTotalMB > 0)) {
+        if (
+          !stopped &&
+          res &&
+          (res.diskTotalGB > 0 || res.memTotalMB > 0 || res.latencyMs > 0)
+        ) {
           setMetrics(res)
         }
       } catch {
-        // silently ignore transient poll failures
+        // ignore transient poll failures
       } finally {
         inFlight = false
       }
     }
 
     poll()
-    const timer = window.setInterval(poll, 3000)
+    const timer = window.setInterval(poll, 4000)
     return () => {
       stopped = true
       window.clearInterval(timer)
     }
-  }, [active, tab.status, tab.kind])
+  }, [visible, tab.status, tab.kind])
 
   const formatGB = (gb: number) => {
     if (gb >= 1024) return `${(gb / 1024).toFixed(1)}T`
@@ -697,32 +1072,82 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     return normalColor
   }
 
+  const latencyBadgeStyle = (ms: number) => {
+    if (ms <= 0) return null
+    if (ms < 60) {
+      return {
+        cls: 'text-[#00F5A0] bg-[#00F5A0]/12 border-[#00F5A0]/25',
+        dot: '#00F5A0',
+      }
+    }
+    if (ms < 160) {
+      return {
+        cls: 'text-amber-300 bg-amber-500/15 border-amber-400/25',
+        dot: '#FBBF24',
+      }
+    }
+    return {
+      cls: 'text-rose-300 bg-rose-500/15 border-rose-400/25',
+      dot: '#FB7185',
+    }
+  }
+
   const diskPct = metrics ? Math.min(100, Math.max(0, metrics.diskPercent)) : 0
   const memPct = metrics ? Math.min(100, Math.max(0, metrics.memPercent)) : 0
   const cpuPct = metrics ? Math.min(100, Math.max(0, metrics.cpuPercent)) : 0
   const diskColor = metricBarColor(diskPct, '#38BDF8')
   const memColor = metricBarColor(memPct, '#C084FC')
   const cpuColor = metricBarColor(cpuPct, '#00F5A0')
+  const rttStyle = metrics ? latencyBadgeStyle(metrics.latencyMs) : null
 
   return (
     <div
-      className={`h-full w-full flex flex-col ${active ? '' : 'hidden'}`}
+      onMouseDown={() => {
+        if (!focused) onFocusPane(tab.id)
+      }}
+      className={`h-full w-full flex flex-col ${visible ? '' : 'hidden'} ${
+        splitMode
+          ? focused
+            ? 'ring-1 ring-inset ring-[#00F5A0]/45 rounded-xl overflow-hidden'
+            : 'ring-1 ring-inset ring-white/[0.08] rounded-xl overflow-hidden opacity-95'
+          : ''
+      }`}
       style={{ backgroundColor: resolvedContainerBg }}
     >
-      {/* Sleek macOS-style terminal status & telemetry bar (1.2x height, z-30 so popovers float cleanly above xterm) */}
-      <div className="relative z-30 h-[40px] px-3.5 bg-[#10131A]/90 backdrop-blur-md border-b border-white/[0.07] flex items-center justify-between gap-4 text-[12px] text-zinc-400 shrink-0">
-        {/* Left: only account & IP:port */}
-        <div className="flex items-center min-w-0 shrink">
+      {/* Sleek macOS-style terminal status & telemetry bar */}
+      <div className="relative z-30 h-[38px] px-3 bg-[#10131A]/90 border-b border-white/[0.07] flex items-center justify-between gap-3 text-[12px] text-zinc-400 shrink-0">
+        {/* Left: account & IP:port + live SSH RTT latency pill */}
+        <div className="flex items-center gap-2 min-w-0 shrink">
+          {splitMode && (
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                focused ? 'bg-[#00F5A0]' : 'bg-zinc-600'
+              }`}
+            />
+          )}
           <span
-            className="text-zinc-200 font-mono text-[12px] truncate"
-            title={tab.subtitle}
+            className="text-zinc-200 font-mono text-[11.5px] truncate"
+            title={`${tab.title} (${tab.subtitle})`}
           >
-            {tab.subtitle}
+            {splitMode ? tab.title : tab.subtitle}
           </span>
+          {tab.kind === 'ssh' && rttStyle && metrics && metrics.latencyMs > 0 && (
+            <span
+              title={`SSH 实时加密隧道往返延迟 (RTT): ${metrics.latencyMs} ms`}
+              className={`px-1.5 py-0.5 rounded-md border font-mono text-[10px] leading-none flex items-center gap-1 shrink-0 ${rttStyle.cls}`}
+            >
+              <Activity className="w-2.5 h-2.5" />
+              <span>{metrics.latencyMs}ms</span>
+            </span>
+          )}
         </div>
 
-        {/* Center: Borderless Disk / Memory / CPU telemetry monitors */}
-        <div className="flex items-center gap-6 shrink-0">
+        {/* Center: Disk / Memory / CPU telemetry monitors (auto-compacts in split view) */}
+        <div
+          className={`items-center shrink-0 ${
+            splitMode ? 'hidden xl:flex gap-3.5' : 'hidden sm:flex gap-5'
+          }`}
+        >
           {/* Disk */}
           <div
             title={
@@ -730,26 +1155,25 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                 ? `磁盘 (${metrics.diskMount || '/'}): 已用 ${metrics.diskUsedGB.toFixed(1)} GB / 共 ${metrics.diskTotalGB.toFixed(1)} GB (${diskPct.toFixed(1)}%)`
                 : '磁盘监控采集...'
             }
-            className="w-[144px] flex flex-col gap-1.5"
+            className={`${splitMode ? 'w-[106px]' : 'w-[136px]'} flex flex-col gap-1`}
           >
-            <div className="flex items-center justify-between gap-1.5 leading-none">
-              <div className="flex items-center gap-1 text-[11px] text-zinc-300 shrink-0">
+            <div className="flex items-center justify-between gap-1 leading-none">
+              <div className="flex items-center gap-1 text-[10.5px] text-zinc-300 shrink-0">
                 <HardDrive className="w-3 h-3" style={{ color: diskColor }} />
                 <span>磁盘</span>
               </div>
-              <span className="font-mono text-[11px] text-zinc-200 tabular-nums truncate">
+              <span className="font-mono text-[10.5px] text-zinc-200 tabular-nums truncate">
                 {metrics && metrics.diskTotalGB > 0
                   ? `${formatGB(metrics.diskUsedGB)}/${formatGB(metrics.diskTotalGB)}`
                   : '--'}
               </span>
             </div>
-            <div className="h-[3.5px] w-full rounded-full bg-white/10 overflow-hidden">
+            <div className="h-[3px] w-full rounded-full bg-white/10 overflow-hidden">
               <div
                 className="h-full rounded-full transition-all duration-500"
                 style={{
                   width: `${diskPct}%`,
                   backgroundColor: diskColor,
-                  boxShadow: `0 0 6px ${diskColor}80`,
                 }}
               />
             </div>
@@ -762,26 +1186,25 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                 ? `内存: 已用 ${formatMB(metrics.memUsedMB)} / 共 ${formatMB(metrics.memTotalMB)} (${memPct.toFixed(1)}%)`
                 : '内存监控采集...'
             }
-            className="w-[144px] flex flex-col gap-1.5"
+            className={`${splitMode ? 'w-[106px]' : 'w-[136px]'} flex flex-col gap-1`}
           >
-            <div className="flex items-center justify-between gap-1.5 leading-none">
-              <div className="flex items-center gap-1 text-[11px] text-zinc-300 shrink-0">
+            <div className="flex items-center justify-between gap-1 leading-none">
+              <div className="flex items-center gap-1 text-[10.5px] text-zinc-300 shrink-0">
                 <MemoryStick className="w-3 h-3" style={{ color: memColor }} />
                 <span>内存</span>
               </div>
-              <span className="font-mono text-[11px] text-zinc-200 tabular-nums truncate">
+              <span className="font-mono text-[10.5px] text-zinc-200 tabular-nums truncate">
                 {metrics && metrics.memTotalMB > 0
                   ? `${formatMB(metrics.memUsedMB)}/${formatMB(metrics.memTotalMB)}`
                   : '--'}
               </span>
             </div>
-            <div className="h-[3.5px] w-full rounded-full bg-white/10 overflow-hidden">
+            <div className="h-[3px] w-full rounded-full bg-white/10 overflow-hidden">
               <div
                 className="h-full rounded-full transition-all duration-500"
                 style={{
                   width: `${memPct}%`,
                   backgroundColor: memColor,
-                  boxShadow: `0 0 6px ${memColor}80`,
                 }}
               />
             </div>
@@ -791,34 +1214,33 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           <div
             title={
               metrics
-                ? `CPU 利用率: ${cpuPct.toFixed(1)}%`
+                ? `CPU 利用率: ${cpuPct.toFixed(1)}%${metrics.loadAvg ? ` · 负载 (1/5/15m): ${metrics.loadAvg}` : ''}`
                 : 'CPU 监控采集...'
             }
-            className="w-[112px] flex flex-col gap-1.5"
+            className={`${splitMode ? 'w-[86px]' : 'w-[106px]'} flex flex-col gap-1`}
           >
-            <div className="flex items-center justify-between gap-1.5 leading-none">
-              <div className="flex items-center gap-1 text-[11px] text-zinc-300 shrink-0">
+            <div className="flex items-center justify-between gap-1 leading-none">
+              <div className="flex items-center gap-1 text-[10.5px] text-zinc-300 shrink-0">
                 <Cpu className="w-3 h-3" style={{ color: cpuColor }} />
                 <span>CPU</span>
               </div>
-              <span className="font-mono text-[11px] text-zinc-200 tabular-nums">
+              <span className="font-mono text-[10.5px] text-zinc-200 tabular-nums">
                 {metrics ? `${cpuPct.toFixed(1)}%` : '--'}
               </span>
             </div>
-            <div className="h-[3.5px] w-full rounded-full bg-white/10 overflow-hidden">
+            <div className="h-[3px] w-full rounded-full bg-white/10 overflow-hidden">
               <div
                 className="h-full rounded-full transition-all duration-500"
                 style={{
                   width: `${cpuPct}%`,
                   backgroundColor: cpuColor,
-                  boxShadow: `0 0 6px ${cpuColor}80`,
                 }}
               />
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0 relative">
+        <div className="flex items-center gap-1 shrink-0 relative">
           {searchOpen && (
             <div className="flex items-center bg-black/80 border border-white/15 rounded-md px-2 h-6 mr-1">
               <input
@@ -841,7 +1263,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   }
                 }}
                 placeholder="查找..."
-                className="w-32 bg-transparent text-[11.5px] text-white focus:outline-none"
+                className="w-28 bg-transparent text-[11.5px] text-white focus:outline-none"
               />
               <button
                 onClick={() => setSearchOpen(false)}
@@ -851,6 +1273,15 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               </button>
             </div>
           )}
+
+          {/* Command Snippets Quick Launcher */}
+          <SnippetsPopover
+            snippets={snippets}
+            broadcastActive={broadcastActive}
+            onRunSnippet={sendTextOrCommand}
+            onSaveSnippet={onSaveSnippet}
+            onDeleteSnippet={onDeleteSnippet}
+          />
 
           {/* Quick Prompt Icon Switcher */}
           <div className="relative">
@@ -1030,7 +1461,6 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                     })}
                   </div>
 
-                  {/* Quick transparency control right inside theme popover */}
                   <div className="pt-2 border-t border-white/10 px-1.5 space-y-2">
                     <div>
                       <div className="flex items-center justify-between text-[11px] mb-1">
@@ -1134,7 +1564,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         </div>
 
         {tab.kind === 'ssh' && sftpOpen && sftpReadyPath && sftpSessionId && (
-          <div className="w-[280px] sm:w-[310px] xl:w-[340px] max-w-[42%] shrink-0 border-l border-white/10 h-full">
+          <div className="w-[260px] sm:w-[300px] xl:w-[330px] max-w-[44%] shrink-0 border-l border-white/10 h-full">
             <SftpPanel
               sessionId={sftpSessionId}
               initialPath={sftpReadyPath}
@@ -1149,3 +1579,5 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     </div>
   )
 }
+
+export const TerminalView = memo(TerminalViewInner)

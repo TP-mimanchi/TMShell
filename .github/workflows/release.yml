@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. v1.0.0)'
+        description: 'Release version tag (e.g. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
 
 permissions:
   contents: write
@@ -184,13 +184,19 @@ jobs:
           body: |
             ## TMShell ${{ steps.ver.outputs.tag }}
 
-            轻量级跨平台桌面端 SSH / 双栏 SFTP / 本地终端客户端（macOS & Windows）。
+            轻量级、零延迟、原生毛玻璃质感的跨平台桌面端 SSH / 双栏 SFTP / 本地终端客户端（macOS & Windows）。
 
-            ### 安装包说明
+            ### ✨ 本次核心更新亮点
+            - **零延迟 SSH 与多开引擎升级**：SSH2 多路复用连接池 + `0ms` 交互快径微批流控 + 纯内建无 `fork` 提示符，消除远程命令回车延迟。
+            - **10–30+ 多标签流畅低内存运行**：引入 WebGL2 动态显存池（仅活跃窗格挂载硬件加速、后台标签零 GPU 显存）+ `React.memo` 按需渲染与流控背压保护。
+            - **同屏分屏 · 命令广播 · 快捷片段 · 全局面板**：新增单屏/双分屏/四宫格无损切换、多机同步广播输入、DevOps 快捷命令库、`⌘K` 全局快速跳转面板、主机并发 TCP 测速与终端实时 RTT 延迟监控。
+            - **SFTP 并发加速与非阻塞后台删除**：启用并发读写流水线；删除文件/大目录时立即关闭确认框并复用底部悬浮进度条（支持 6 路并发删除与随时取消）。
+
+            ### 📦 安装包说明
             - **macOS (Apple Silicon & Intel 通用版)**：`TMShell-${{ steps.ver.outputs.tag }}-macOS-universal.dmg`
             - **Windows (x64)**：`TMShell-${{ steps.ver.outputs.tag }}-Windows-amd64.zip`
 
-            ### macOS 首次打开提示处理
+            ### 💡 macOS 首次打开提示处理
             本免费开源版本未购买 Apple Developer 签名证书，若首次打开提示「无法验证开发者」或「已损坏，无法打开」，请将 `TMShell.app` 拖入「应用程序」后，在系统终端执行一次以下命令放行即可：
             ```bash
             xattr -cr /Applications/TMShell.app

@@ -2,6 +2,8 @@ package sshclient
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -32,20 +34,58 @@ type ConnectOptions struct {
 	FileColorEnhanced bool
 }
 
+var readBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+// preferredCiphers prioritizes hardware-accelerated AEAD ciphers with minimal CPU/latency overhead
+// while keeping CTR fallbacks for older OpenSSH daemons.
+var preferredCiphers = []string{
+	"aes128-gcm@openssh.com",
+	"chacha20-poly1305@openssh.com",
+	"aes256-gcm@openssh.com",
+	"aes128-ctr",
+	"aes192-ctr",
+	"aes256-ctr",
+}
+
+type sharedConn struct {
+	key    string
+	client *ssh.Client
+	stopKA chan struct{}
+	mu     sync.Mutex
+	refs   int
+	dead   bool
+}
+
+type inflightDial struct {
+	done chan struct{}
+	sc   *sharedConn
+	err  error
+}
+
 type Session struct {
-	ID      string
-	Host    model.HostConfig
-	Client  *ssh.Client
-	SSHSess *ssh.Session
-	Stdin   io.WriteCloser
-	stopKA  chan struct{}
-	mu      sync.Mutex
-	closed  bool
+	ID        string
+	Host      model.HostConfig
+	Client    *ssh.Client
+	shared    *sharedConn
+	SSHSess   *ssh.Session
+	Stdin     io.WriteCloser
+	writeCh   chan []byte
+	stopWrite chan struct{}
+	mu        sync.Mutex
+	closed    bool
 }
 
 type Manager struct {
 	mu             sync.RWMutex
 	sessions       map[string]*Session
+	poolMu         sync.Mutex
+	pool           map[string]*sharedConn
+	dialing        map[string]*inflightDial
 	knownHostsPath string
 	knownHostsMu   sync.Mutex
 }
@@ -53,11 +93,29 @@ type Manager struct {
 func NewManager(knownHostsPath string) *Manager {
 	return &Manager{
 		sessions:       make(map[string]*Session),
+		pool:           make(map[string]*sharedConn),
+		dialing:        make(map[string]*inflightDial),
 		knownHostsPath: knownHostsPath,
 	}
 }
 
-// BuildClientConfig creates an ssh.ClientConfig for the given host config.
+func poolKey(h model.HostConfig, opts ConnectOptions) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf(
+		"%s|%d|%s|%s|%s|%s|%s|%s|%s",
+		strings.TrimSpace(h.Host),
+		h.Port,
+		h.Username,
+		h.AuthType,
+		h.Password,
+		h.PrivateKeyPath,
+		h.PrivateKeyContent,
+		h.Passphrase,
+		opts.HostKeyPolicy,
+	)))
+	return hex.EncodeToString(sum[:16])
+}
+
+// BuildClientConfig creates an ssh.ClientConfig tuned for low-latency interactive sessions.
 func (m *Manager) BuildClientConfig(h model.HostConfig, opts ConnectOptions) (*ssh.ClientConfig, error) {
 	timeoutSec := opts.TimeoutSec
 	if timeoutSec <= 0 {
@@ -108,6 +166,9 @@ func (m *Manager) BuildClientConfig(h model.HostConfig, opts ConnectOptions) (*s
 	}
 
 	return &ssh.ClientConfig{
+		Config: ssh.Config{
+			Ciphers: preferredCiphers,
+		},
 		User:            h.Username,
 		Auth:            authMethods,
 		HostKeyCallback: hostKeyCB,
@@ -240,35 +301,6 @@ func (m *Manager) tofuHostKeyCallback() ssh.HostKeyCallback {
 	}
 }
 
-// detectRemoteShell silently probes whether the remote host has bash/zsh and mktemp.
-func detectRemoteShell(client *ssh.Client) string {
-	s, err := client.NewSession()
-	if err != nil {
-		return ""
-	}
-	done := make(chan string, 1)
-	go func() {
-		defer s.Close()
-		var out bytes.Buffer
-		s.Stdout = &out
-		cmd := `sh -c 'command -v mktemp >/dev/null 2>&1 || exit 1; shname=$(basename "${SHELL:-}"); if [ "$shname" = "zsh" ] && command -v zsh >/dev/null 2>&1; then echo zsh; elif command -v bash >/dev/null 2>&1; then echo bash; fi'`
-		if err := s.Run(cmd); err != nil {
-			done <- ""
-			return
-		}
-		done <- strings.TrimSpace(out.String())
-	}()
-
-	select {
-	case sh := <-done:
-		return sh
-	case <-time.After(2 * time.Second):
-		// Actively close the probe session so the goroutine unblocks immediately
-		_ = s.Close()
-		return ""
-	}
-}
-
 func buildStyledRemoteStartCmd(remoteShell string, opts ConnectOptions) string {
 	switch remoteShell {
 	case "zsh":
@@ -299,21 +331,263 @@ exec bash --rcfile "$_TMS_RC" -i`, snippet)
 	}
 }
 
-// DialClient dials an SSH server and returns the raw *ssh.Client (useful for standalone SFTP).
+// buildSingleShotBootstrapCmd eliminates the extra SSH probe session round-trip by detecting
+// zsh/bash and bootstrapping the styled interactive shell inside one single SSH channel.
+func buildSingleShotBootstrapCmd(opts ConnectOptions) string {
+	zshStart := buildStyledRemoteStartCmd("zsh", opts)
+	bashStart := buildStyledRemoteStartCmd("bash", opts)
+	return fmt.Sprintf(`if command -v mktemp >/dev/null 2>&1; then
+  _tms_sh=$(basename "${SHELL:-}")
+  if [ "$_tms_sh" = "zsh" ] && command -v zsh >/dev/null 2>&1; then
+    unset _tms_sh
+    %s
+  elif command -v bash >/dev/null 2>&1; then
+    unset _tms_sh
+    %s
+  fi
+  unset _tms_sh
+fi
+if [ -n "${SHELL:-}" ] && [ -x "${SHELL}" ]; then
+  exec "${SHELL}" -l
+fi
+exec /bin/sh -l`, zshStart, bashStart)
+}
+
+// DialClient dials an SSH server with TCP_NODELAY and KeepAlive enabled.
 func (m *Manager) DialClient(h model.HostConfig, opts ConnectOptions) (*ssh.Client, error) {
 	cfg, err := m.BuildClientConfig(h, opts)
 	if err != nil {
 		return nil, err
 	}
-	addr := net.JoinHostPort(h.Host, fmt.Sprintf("%d", h.Port))
-	client, err := ssh.Dial("tcp", addr, cfg)
+	port := h.Port
+	if port <= 0 {
+		port = 22
+	}
+	addr := net.JoinHostPort(h.Host, fmt.Sprintf("%d", port))
+	dialer := net.Dialer{
+		Timeout:   cfg.Timeout,
+		KeepAlive: 30 * time.Second,
+	}
+	rawConn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("SSH 连接失败 (%s): %w", addr, err)
 	}
-	return client, nil
+	if tcpConn, ok := rawConn.(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+		_ = tcpConn.SetKeepAlive(true)
+		_ = tcpConn.SetKeepAlivePeriod(30 * time.Second)
+	}
+
+	if cfg.Timeout > 0 {
+		_ = rawConn.SetDeadline(time.Now().Add(cfg.Timeout))
+	}
+	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, cfg)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("SSH 握手或认证失败 (%s): %w", addr, err)
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+
+	return ssh.NewClient(sshConn, chans, reqs), nil
 }
 
-// Connect establishes an interactive SSH PTY session and starts streaming output.
+func sendKeepAliveWithTimeout(client *ssh.Client, timeout time.Duration) (time.Duration, error) {
+	start := time.Now()
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		return time.Since(start), err
+	case <-time.After(timeout):
+		return timeout, errors.New("keepalive timeout")
+	}
+}
+
+// acquireSharedClient multiplexes multiple SSH tabs to the same host over one *ssh.Client
+// with singleflight deduplication and automatic stale-connection eviction.
+func (m *Manager) acquireSharedClient(h model.HostConfig, opts ConnectOptions) (*sharedConn, error) {
+	key := poolKey(h, opts)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		m.poolMu.Lock()
+		if existing, ok := m.pool[key]; ok {
+			existing.mu.Lock()
+			if !existing.dead {
+				existing.refs++
+				existing.mu.Unlock()
+				m.poolMu.Unlock()
+
+				// Quick liveness check when reusing an existing pooled connection
+				if _, err := sendKeepAliveWithTimeout(existing.client, 2*time.Second); err == nil {
+					return existing, nil
+				}
+				// Underlying connection is stale; mark dead and retry a fresh dial
+				m.markDeadAndRelease(existing)
+				continue
+			}
+			existing.mu.Unlock()
+		}
+
+		if flight, busy := m.dialing[key]; busy {
+			m.poolMu.Unlock()
+			<-flight.done
+			if flight.err != nil {
+				return nil, flight.err
+			}
+			flight.sc.mu.Lock()
+			if !flight.sc.dead {
+				flight.sc.refs++
+				flight.sc.mu.Unlock()
+				return flight.sc, nil
+			}
+			flight.sc.mu.Unlock()
+			continue
+		}
+
+		flight := &inflightDial{done: make(chan struct{})}
+		m.dialing[key] = flight
+		m.poolMu.Unlock()
+
+		client, err := m.DialClient(h, opts)
+		if err != nil {
+			m.poolMu.Lock()
+			delete(m.dialing, key)
+			m.poolMu.Unlock()
+			flight.err = err
+			close(flight.done)
+			return nil, err
+		}
+
+		sc := &sharedConn{
+			key:    key,
+			client: client,
+			stopKA: make(chan struct{}),
+			refs:   1,
+		}
+
+		if opts.KeepAliveEnabled {
+			kaSec := h.KeepAliveInterval
+			if kaSec <= 0 {
+				kaSec = opts.KeepAliveInterval
+			}
+			if kaSec <= 0 {
+				kaSec = 30
+			}
+			go m.runSharedKeepAlive(sc, time.Duration(kaSec)*time.Second)
+		}
+
+		m.poolMu.Lock()
+		m.pool[key] = sc
+		delete(m.dialing, key)
+		m.poolMu.Unlock()
+
+		flight.sc = sc
+		close(flight.done)
+		return sc, nil
+	}
+
+	// Final direct fallback
+	client, err := m.DialClient(h, opts)
+	if err != nil {
+		return nil, err
+	}
+	sc := &sharedConn{
+		key:    key,
+		client: client,
+		stopKA: make(chan struct{}),
+		refs:   1,
+	}
+	return sc, nil
+}
+
+func (m *Manager) runSharedKeepAlive(sc *sharedConn, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	missed := 0
+	for {
+		select {
+		case <-sc.stopKA:
+			return
+		case <-ticker.C:
+			if _, err := sendKeepAliveWithTimeout(sc.client, 10*time.Second); err != nil {
+				missed++
+				if missed >= 2 {
+					// Proactively tear down half-open dead TCP sockets so sessions fail fast
+					sc.mu.Lock()
+					sc.dead = true
+					sc.mu.Unlock()
+					m.poolMu.Lock()
+					if cur, ok := m.pool[sc.key]; ok && cur == sc {
+						delete(m.pool, sc.key)
+					}
+					m.poolMu.Unlock()
+					_ = sc.client.Close()
+					return
+				}
+			} else {
+				missed = 0
+			}
+		}
+	}
+}
+
+func (m *Manager) markDeadAndRelease(sc *sharedConn) {
+	var shouldClose bool
+	m.poolMu.Lock()
+	if cur, ok := m.pool[sc.key]; ok && cur == sc {
+		delete(m.pool, sc.key)
+	}
+	sc.mu.Lock()
+	sc.dead = true
+	sc.refs--
+	if sc.refs <= 0 {
+		shouldClose = true
+	}
+	sc.mu.Unlock()
+	m.poolMu.Unlock()
+
+	if shouldClose {
+		select {
+		case <-sc.stopKA:
+		default:
+			close(sc.stopKA)
+		}
+		_ = sc.client.Close()
+	}
+}
+
+func (m *Manager) releaseSharedClient(sc *sharedConn) {
+	if sc == nil {
+		return
+	}
+	var shouldClose bool
+	m.poolMu.Lock()
+	sc.mu.Lock()
+	sc.refs--
+	if sc.refs <= 0 {
+		shouldClose = true
+		sc.dead = true
+		if cur, ok := m.pool[sc.key]; ok && cur == sc {
+			delete(m.pool, sc.key)
+		}
+	}
+	sc.mu.Unlock()
+	m.poolMu.Unlock()
+
+	if shouldClose {
+		select {
+		case <-sc.stopKA:
+		default:
+			close(sc.stopKA)
+		}
+		_ = sc.client.Close()
+	}
+}
+
+// Connect establishes an interactive SSH PTY session over a multiplexed transport.
 func (m *Manager) Connect(
 	sessionID string,
 	h model.HostConfig,
@@ -329,23 +603,24 @@ func (m *Manager) Connect(
 		rows = 24
 	}
 
-	client, err := m.DialClient(h, opts)
+	sc, err := m.acquireSharedClient(h, opts)
 	if err != nil {
 		return err
 	}
 
-	// Detect remote shell if hacker prompt or enhanced file colors are enabled
-	var styledCmd string
-	if opts.PromptStyle != "native" || opts.FileColorEnhanced {
-		if sh := detectRemoteShell(client); sh != "" {
-			styledCmd = buildStyledRemoteStartCmd(sh, opts)
-		}
-	}
-
-	sshSess, err := client.NewSession()
+	sshSess, err := sc.client.NewSession()
 	if err != nil {
-		_ = client.Close()
-		return fmt.Errorf("创建 SSH 会话失败: %w", err)
+		// Pooled connection might have dropped right between health check and NewSession: retry once
+		m.markDeadAndRelease(sc)
+		sc, err = m.acquireSharedClient(h, opts)
+		if err != nil {
+			return err
+		}
+		sshSess, err = sc.client.NewSession()
+		if err != nil {
+			m.releaseSharedClient(sc)
+			return fmt.Errorf("创建 SSH 会话失败: %w", err)
+		}
 	}
 
 	termType := strings.TrimSpace(opts.TerminalType)
@@ -355,107 +630,96 @@ func (m *Manager) Connect(
 
 	modes := ssh.TerminalModes{
 		ssh.ECHO:          1,
-		ssh.TTY_OP_ISPEED: 14400,
-		ssh.TTY_OP_OSPEED: 14400,
+		ssh.TTY_OP_ISPEED: 115200,
+		ssh.TTY_OP_OSPEED: 115200,
 	}
 	if err := sshSess.RequestPty(termType, rows, cols, modes); err != nil {
 		_ = sshSess.Close()
-		_ = client.Close()
+		m.releaseSharedClient(sc)
 		return fmt.Errorf("申请 PTY 失败: %w", err)
 	}
 
 	stdin, err := sshSess.StdinPipe()
 	if err != nil {
 		_ = sshSess.Close()
-		_ = client.Close()
+		m.releaseSharedClient(sc)
 		return fmt.Errorf("获取 Stdin 失败: %w", err)
 	}
 	stdout, err := sshSess.StdoutPipe()
 	if err != nil {
 		_ = sshSess.Close()
-		_ = client.Close()
+		m.releaseSharedClient(sc)
 		return fmt.Errorf("获取 Stdout 失败: %w", err)
 	}
 	stderr, err := sshSess.StderrPipe()
 	if err != nil {
 		_ = sshSess.Close()
-		_ = client.Close()
+		m.releaseSharedClient(sc)
 		return fmt.Errorf("获取 Stderr 失败: %w", err)
 	}
 
-	if styledCmd != "" {
-		if err := sshSess.Start(styledCmd); err != nil {
-			// Fallback to plain login shell
+	useStyledBootstrap := opts.PromptStyle != "native" || opts.FileColorEnhanced
+	if useStyledBootstrap {
+		bootstrap := buildSingleShotBootstrapCmd(opts)
+		if err := sshSess.Start(bootstrap); err != nil {
 			if serr := sshSess.Shell(); serr != nil {
 				_ = sshSess.Close()
-				_ = client.Close()
+				m.releaseSharedClient(sc)
 				return fmt.Errorf("启动远程 Shell 失败: %w", serr)
 			}
 		}
 	} else {
 		if err := sshSess.Shell(); err != nil {
 			_ = sshSess.Close()
-			_ = client.Close()
+			m.releaseSharedClient(sc)
 			return fmt.Errorf("启动远程 Shell 失败: %w", err)
 		}
 	}
 
 	sess := &Session{
-		ID:      sessionID,
-		Host:    h,
-		Client:  client,
-		SSHSess: sshSess,
-		Stdin:   stdin,
-		stopKA:  make(chan struct{}),
+		ID:        sessionID,
+		Host:      h,
+		Client:    sc.client,
+		shared:    sc,
+		SSHSess:   sshSess,
+		Stdin:     stdin,
+		writeCh:   make(chan []byte, 256),
+		stopWrite: make(chan struct{}),
 	}
 
 	m.mu.Lock()
 	m.sessions[sessionID] = sess
 	m.mu.Unlock()
 
-	if opts.KeepAliveEnabled {
-		kaSec := h.KeepAliveInterval
-		if kaSec <= 0 {
-			kaSec = opts.KeepAliveInterval
-		}
-		if kaSec <= 0 {
-			kaSec = 30
-		}
-		go func() {
-			ticker := time.NewTicker(time.Duration(kaSec) * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-sess.stopKA:
-					return
-				case <-ticker.C:
-					_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-					if err != nil {
-						return
-					}
-				}
-			}
-		}()
-	}
+	// Dedicated non-blocking write loop with opportunistic batching of queued keystrokes
+	go sess.writeLoop()
 
 	readStream := func(r io.Reader) {
-		buf := make([]byte, 8192)
+		bufPtr := readBufPool.Get().(*[]byte)
+		buf := *bufPtr
+		defer readBufPool.Put(bufPtr)
+
 		for {
-			n, err := r.Read(buf)
+			n, rerr := r.Read(buf)
 			if n > 0 && onOutput != nil {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				onOutput(sessionID, chunk)
+				onOutput(sessionID, buf[:n])
 			}
-			if err != nil {
+			if rerr != nil {
 				return
 			}
 		}
 	}
 
-	go readStream(stderr)
+	var streamWG sync.WaitGroup
+	streamWG.Add(1)
+	go func() {
+		defer streamWG.Done()
+		readStream(stderr)
+	}()
+
 	go func() {
 		readStream(stdout)
+		streamWG.Wait()
 		waitErr := sshSess.Wait()
 		var errMsg string
 		if waitErr != nil && !errors.Is(waitErr, io.EOF) {
@@ -475,7 +739,44 @@ func (m *Manager) Connect(
 	return nil
 }
 
+func (s *Session) writeLoop() {
+	var coalesced []byte
+	for {
+		select {
+		case <-s.stopWrite:
+			return
+		case first, ok := <-s.writeCh:
+			if !ok {
+				return
+			}
+			coalesced = append(coalesced[:0], first...)
+		drainLoop:
+			for len(coalesced) < 32*1024 {
+				select {
+				case more, ok := <-s.writeCh:
+					if !ok {
+						break drainLoop
+					}
+					coalesced = append(coalesced, more...)
+				default:
+					break drainLoop
+				}
+			}
+			if _, err := s.Stdin.Write(coalesced); err != nil {
+				return
+			}
+			if cap(coalesced) > 16*1024 {
+				coalesced = nil
+			}
+		}
+	}
+}
+
+// Write enqueues terminal input without blocking the UI RPC caller unless the queue is saturated.
 func (m *Manager) Write(sessionID string, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
 	m.mu.RLock()
 	sess, ok := m.sessions[sessionID]
 	m.mu.RUnlock()
@@ -483,12 +784,25 @@ func (m *Manager) Write(sessionID string, data []byte) error {
 		return fmt.Errorf("SSH session not found: %s", sessionID)
 	}
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	if sess.closed {
+		sess.mu.Unlock()
 		return errors.New("SSH session closed")
 	}
-	_, err := sess.Stdin.Write(data)
-	return err
+	stopCh := sess.stopWrite
+	writeCh := sess.writeCh
+	sess.mu.Unlock()
+
+	cp := make([]byte, len(data))
+	copy(cp, data)
+
+	select {
+	case writeCh <- cp:
+		return nil
+	case <-stopCh:
+		return errors.New("SSH session closed")
+	case <-time.After(3 * time.Second):
+		return errors.New("SSH write timeout")
+	}
 }
 
 func (m *Manager) Resize(sessionID string, cols, rows int) error {
@@ -496,6 +810,12 @@ func (m *Manager) Resize(sessionID string, cols, rows int) error {
 	sess, ok := m.sessions[sessionID]
 	m.mu.RUnlock()
 	if !ok || cols <= 0 || rows <= 0 {
+		return nil
+	}
+	sess.mu.Lock()
+	closed := sess.closed
+	sess.mu.Unlock()
+	if closed {
 		return nil
 	}
 	return sess.SSHSess.WindowChange(rows, cols)
@@ -511,6 +831,60 @@ func (m *Manager) GetClient(sessionID string) (*ssh.Client, bool) {
 	return sess.Client, true
 }
 
+func (m *Manager) GetSessionHostID(sessionID string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if sess, ok := m.sessions[sessionID]; ok {
+		return sess.Host.ID
+	}
+	return ""
+}
+
+// MeasureRTT measures exact SSH transport round-trip latency in milliseconds with zero remote process forks.
+func (m *Manager) MeasureRTT(sessionID string) (int64, error) {
+	client, ok := m.GetClient(sessionID)
+	if !ok {
+		return 0, errors.New("SSH session not found")
+	}
+	d, err := sendKeepAliveWithTimeout(client, 3*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	ms := d.Milliseconds()
+	if ms < 1 && d > 0 {
+		ms = 1
+	}
+	return ms, nil
+}
+
+// PingHostTCP measures TCP handshake latency to host:port for pre-connection reachability checks.
+func PingHostTCP(host string, port int, timeout time.Duration) (int64, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return 0, errors.New("empty host")
+	}
+	if port <= 0 {
+		port = 22
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return 0, err
+	}
+	ms := time.Since(start).Milliseconds()
+	_ = conn.Close()
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, nil
+}
+
+// RunCommand executes a non-interactive probe command with a strict 4.5s timeout so hung
+// remote commands (e.g. stale NFS mounts) never leak goroutines or SSH channels.
 func (m *Manager) RunCommand(sessionID, command string) (string, error) {
 	client, ok := m.GetClient(sessionID)
 	if !ok {
@@ -520,13 +894,27 @@ func (m *Manager) RunCommand(sessionID, command string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer s.Close()
-	var out bytes.Buffer
-	s.Stdout = &out
-	if err := s.Run(command); err != nil {
-		return out.String(), err
+
+	type cmdRes struct {
+		out string
+		err error
 	}
-	return out.String(), nil
+	done := make(chan cmdRes, 1)
+	go func() {
+		defer s.Close()
+		var out bytes.Buffer
+		s.Stdout = &out
+		rerr := s.Run(command)
+		done <- cmdRes{out: out.String(), err: rerr}
+	}()
+
+	select {
+	case res := <-done:
+		return res.out, res.err
+	case <-time.After(4500 * time.Millisecond):
+		_ = s.Close()
+		return "", errors.New("remote command timed out")
+	}
 }
 
 func (m *Manager) Close(sessionID string) error {
@@ -543,11 +931,15 @@ func (m *Manager) Close(sessionID string) error {
 		return nil
 	}
 	sess.closed = true
-	close(sess.stopKA)
+	close(sess.stopWrite)
+	sc := sess.shared
+	sess.shared = nil
 	sess.mu.Unlock()
 
-	_ = sess.SSHSess.Close()
-	return sess.Client.Close()
+	_ = sess.Stdin.Close()
+	err := sess.SSHSess.Close()
+	m.releaseSharedClient(sc)
+	return err
 }
 
 func (m *Manager) CloseAll() {

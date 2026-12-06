@@ -67,13 +67,11 @@ func startPlatformPTY(sessionID string, cols, rows int, opts StartOptions, onOut
 	}
 
 	go func() {
-		buf := make([]byte, 8192)
+		buf := make([]byte, 32*1024)
 		for {
 			n, err := cpty.Read(buf)
 			if n > 0 && onOutput != nil {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				onOutput(sessionID, chunk)
+				onOutput(sessionID, buf[:n])
 			}
 			if err != nil {
 				var errMsg string

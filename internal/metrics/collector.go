@@ -35,18 +35,15 @@ func (c *Collector) Forget(sessionID string) {
 }
 
 // RemoteProbeCommand returns a fast POSIX shell one-liner that collects
-// CPU, Memory, and root Disk stats in one shot on Linux or macOS.
+// CPU, Memory, LoadAvg, and local root Disk stats in one shot on Linux or macOS.
 func (c *Collector) RemoteProbeCommand(sessionID string) string {
 	c.mu.Lock()
 	_, hasPrev := c.prevCPUs[sessionID]
 	c.mu.Unlock()
 
-	// On first Linux sample, do a quick 200ms two-point read so the very first
-	// UI update already shows an accurate real-time CPU%. Subsequent polls do
-	// a single instant read and diff against the cached sample in Go.
-	cpuStep := `head -n 1 /proc/stat`
+	cpuStep := `read -r _l < /proc/stat && printf '%s\n' "$_l"`
 	if !hasPrev {
-		cpuStep = `head -n 1 /proc/stat; sleep 0.2; head -n 1 /proc/stat`
+		cpuStep = `read -r _l < /proc/stat && printf '%s\n' "$_l"; sleep 0.15; read -r _l < /proc/stat && printf '%s\n' "$_l"`
 	}
 
 	return fmt.Sprintf(`sh -c '
@@ -54,19 +51,23 @@ if [ -r /proc/stat ] && [ -r /proc/meminfo ]; then
   echo "__OS__linux"
   echo "__CPU__"
   %s
+  echo "__LOAD__"
+  read -r _ld < /proc/loadavg 2>/dev/null && printf "%%s\n" "$_ld"
   echo "__MEM__"
   grep -E "^(MemTotal|MemFree|MemAvailable|Buffers|Cached):" /proc/meminfo
   echo "__DISK__"
-  df -kP / 2>/dev/null | tail -n 1
+  (df -lkP / 2>/dev/null || df -kP / 2>/dev/null) | tail -n 1
 elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
   echo "__OS__darwin"
   echo "__CPU__"
-  top -l 1 -n 0 2>/dev/null | grep -i "CPU usage" | head -n 1
+  ps -A -o %%cpu 2>/dev/null | awk -v n="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 1)" "NR>1{s+=\$1} END{if(n<1)n=1; u=s/n; if(u>100)u=100; printf \"CPU usage: %%.1f%%%% user, 0.0%%%% sys, %%.1f%%%% idle\n\", u, 100-u}"
+  echo "__LOAD__"
+  sysctl -n vm.loadavg 2>/dev/null
   echo "__MEM__"
   sysctl -n hw.memsize 2>/dev/null
   vm_stat 2>/dev/null
   echo "__DISK__"
-  df -kP / 2>/dev/null | tail -n 1
+  (df -lkP / 2>/dev/null || df -kP / 2>/dev/null) | tail -n 1
 fi
 '`, cpuStep)
 }
@@ -92,7 +93,7 @@ func (c *Collector) Parse(sessionID, raw string) (model.ServerMetrics, error) {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	osType := ""
 	section := ""
-	var cpuLines, memLines, diskLines []string
+	var cpuLines, loadLines, memLines, diskLines []string
 
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
@@ -107,6 +108,9 @@ func (c *Collector) Parse(sessionID, raw string) (model.ServerMetrics, error) {
 		case "__CPU__":
 			section = "cpu"
 			continue
+		case "__LOAD__":
+			section = "load"
+			continue
 		case "__MEM__":
 			section = "mem"
 			continue
@@ -117,6 +121,8 @@ func (c *Collector) Parse(sessionID, raw string) (model.ServerMetrics, error) {
 		switch section {
 		case "cpu":
 			cpuLines = append(cpuLines, t)
+		case "load":
+			loadLines = append(loadLines, t)
 		case "mem":
 			memLines = append(memLines, t)
 		case "disk":
@@ -126,6 +132,16 @@ func (c *Collector) Parse(sessionID, raw string) (model.ServerMetrics, error) {
 
 	if osType == "" {
 		return m, fmt.Errorf("unsupported remote host for metrics")
+	}
+
+	if len(loadLines) > 0 {
+		cleaned := strings.Trim(loadLines[0], "{} ")
+		fields := strings.Fields(cleaned)
+		if len(fields) >= 3 {
+			m.LoadAvg = fmt.Sprintf("%s / %s / %s", fields[0], fields[1], fields[2])
+		} else if len(fields) >= 1 {
+			m.LoadAvg = fields[0]
+		}
 	}
 
 	// Parse Disk (POSIX df -kP /)
@@ -193,7 +209,7 @@ func (c *Collector) Parse(sessionID, raw string) (model.ServerMetrics, error) {
 			m.MemPercent = clampPct(usedKB * 100 / totalKB)
 		}
 	} else if osType == "darwin" {
-		// Parse macOS `top -l 1` CPU usage: e.g. "CPU usage: 12.34% user, 5.67% sys, 81.99% idle"
+		// Parse macOS CPU usage line: "CPU usage: 12.3% user, 0.0% sys, 87.7% idle"
 		for _, cl := range cpuLines {
 			lower := strings.ToLower(cl)
 			if idx := strings.Index(lower, "idle"); idx > 0 {

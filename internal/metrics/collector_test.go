@@ -9,6 +9,8 @@ __OS__linux
 __CPU__
 cpu  1000 0 500 8000 100 0 0 0 0 0
 cpu  1150 0 550 8750 100 0 0 0 0 0
+__LOAD__
+0.42 0.38 0.31 1/412 19283
 __MEM__
 MemTotal:       16384000 kB
 MemFree:         2048000 kB
@@ -24,6 +26,9 @@ __DISK__
 	}
 	if m.CPUPercent < 20 || m.CPUPercent > 22 {
 		t.Fatalf("unexpected CPU%%: %.1f", m.CPUPercent)
+	}
+	if m.LoadAvg != "0.42 / 0.38 / 0.31" {
+		t.Fatalf("expected LoadAvg '0.42 / 0.38 / 0.31', got %q", m.LoadAvg)
 	}
 	if m.MemPercent != 50.0 {
 		t.Fatalf("expected MemPercent 50.0, got %.1f", m.MemPercent)

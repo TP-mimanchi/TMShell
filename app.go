@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -21,15 +23,24 @@ import (
 	"tmshell/internal/sftpclient"
 	"tmshell/internal/sshclient"
 	"tmshell/internal/store"
+	"tmshell/internal/termstream"
 )
 
+type cachedMetrics struct {
+	data      model.ServerMetrics
+	fetchedAt time.Time
+}
+
 type App struct {
-	ctx        context.Context
-	store      *store.Store
-	localPTY   *localpty.Manager
-	sshMgr     *sshclient.Manager
-	sftpMgr    *sftpclient.Manager
-	metricsCol *metrics.Collector
+	ctx          context.Context
+	store        *store.Store
+	localPTY     *localpty.Manager
+	sshMgr       *sshclient.Manager
+	sftpMgr      *sftpclient.Manager
+	metricsCol   *metrics.Collector
+	streamHub    *termstream.Hub
+	metricsMu    sync.Mutex
+	metricsCache map[string]cachedMetrics
 }
 
 func NewApp() *App {
@@ -37,13 +48,20 @@ func NewApp() *App {
 	if err != nil {
 		panic(fmt.Sprintf("failed to initialize TMShell store: %v", err))
 	}
-	return &App{
-		store:      st,
-		localPTY:   localpty.NewManager(),
-		sshMgr:     sshclient.NewManager(st.KnownHostsPath()),
-		sftpMgr:    sftpclient.NewManager(),
-		metricsCol: metrics.NewCollector(),
+	app := &App{
+		store:        st,
+		localPTY:     localpty.NewManager(),
+		sshMgr:       sshclient.NewManager(st.KnownHostsPath()),
+		sftpMgr:      sftpclient.NewManager(),
+		metricsCol:   metrics.NewCollector(),
+		metricsCache: make(map[string]cachedMetrics),
 	}
+	app.streamHub = termstream.NewHub(func(id string, data []byte) {
+		if app.ctx != nil && len(data) > 0 {
+			runtime.EventsEmit(app.ctx, "terminal:data:"+id, base64.StdEncoding.EncodeToString(data))
+		}
+	})
+	return app
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -56,9 +74,11 @@ func (a *App) domReady(ctx context.Context) {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	a.streamHub.CloseAll()
 	a.sftpMgr.CloseAll()
 	a.sshMgr.CloseAll()
 	a.localPTY.CloseAll()
+	a.store.Flush()
 }
 
 func (a *App) sshConnectOpts(s model.AppSettings) sshclient.ConnectOptions {
@@ -81,6 +101,35 @@ func (a *App) sftpTransferOpts(s model.AppSettings) sftpclient.TransferOptions {
 	}
 }
 
+// SetActiveSessions informs the backend output coalescer which terminal session IDs
+// are currently visible on screen (single tab or split-pane grid) so active sessions
+// enjoy a 0ms interactive fast-path while hidden background sessions coalesce IPC at 80ms.
+func (a *App) SetActiveSessions(sessionIDs []string) {
+	a.streamHub.SetActiveSessions(sessionIDs)
+}
+
+// BroadcastTerminalInput sends input simultaneously to multiple SSH and/or Local sessions
+// in a single IPC call (used by Split-View / Multi-Server Broadcast Mode).
+func (a *App) BroadcastTerminalInput(sessionIDs []string, data string) error {
+	if data == "" || len(sessionIDs) == 0 {
+		return nil
+	}
+	raw := []byte(data)
+	var firstErr error
+	for _, id := range sessionIDs {
+		if strings.HasPrefix(id, "local_") {
+			if err := a.localPTY.Write(id, raw); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			if err := a.sshMgr.Write(id, raw); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 // --- Groups ---
 
 func (a *App) ListGroups() []model.HostGroup {
@@ -95,7 +144,7 @@ func (a *App) DeleteGroup(id string) error {
 	return a.store.DeleteGroup(id)
 }
 
-// --- Hosts ---
+// --- Hosts & TCP Latency Ping ---
 
 func (a *App) ListHosts() []model.HostConfig {
 	return a.store.ListHostsSafe()
@@ -111,6 +160,56 @@ func (a *App) SaveHost(h model.HostConfig) (model.HostConfig, error) {
 
 func (a *App) DeleteHost(id string) error {
 	return a.store.DeleteHost(id)
+}
+
+func (a *App) PingHost(hostID string) model.HostPingResult {
+	h, ok := a.store.GetHost(hostID)
+	if !ok {
+		return model.HostPingResult{HostID: hostID, Reachable: false, Error: "host not found"}
+	}
+	ms, err := sshclient.PingHostTCP(h.Host, h.Port, 2500*time.Millisecond)
+	if err != nil {
+		return model.HostPingResult{HostID: hostID, Reachable: false, Error: err.Error()}
+	}
+	return model.HostPingResult{HostID: hostID, Reachable: true, LatencyMs: ms}
+}
+
+func (a *App) PingHosts(hostIDs []string) []model.HostPingResult {
+	if len(hostIDs) == 0 {
+		hosts := a.store.ListHosts()
+		hostIDs = make([]string, len(hosts))
+		for i, h := range hosts {
+			hostIDs[i] = h.ID
+		}
+	}
+	results := make([]model.HostPingResult, len(hostIDs))
+	sem := make(chan struct{}, 10)
+	var wg sync.WaitGroup
+	for i, id := range hostIDs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, hid string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[idx] = a.PingHost(hid)
+		}(i, id)
+	}
+	wg.Wait()
+	return results
+}
+
+// --- Command Snippets ---
+
+func (a *App) ListSnippets() []model.CommandSnippet {
+	return a.store.ListSnippets()
+}
+
+func (a *App) SaveSnippet(sn model.CommandSnippet) (model.CommandSnippet, error) {
+	return a.store.SaveSnippet(sn)
+}
+
+func (a *App) DeleteSnippet(id string) error {
+	return a.store.DeleteSnippet(id)
 }
 
 // --- Import ~/.ssh/config ---
@@ -160,9 +259,10 @@ func (a *App) StartLocalTerminal(sessionID string, cols, rows int) error {
 		rows,
 		opts,
 		func(id string, data []byte) {
-			runtime.EventsEmit(a.ctx, "terminal:data:"+id, base64.StdEncoding.EncodeToString(data))
+			a.streamHub.Push(id, data)
 		},
 		func(id string, errMsg string) {
+			a.streamHub.CloseSession(id)
 			runtime.EventsEmit(a.ctx, "terminal:exit:"+id, errMsg)
 		},
 	)
@@ -177,6 +277,7 @@ func (a *App) ResizeLocalTerminal(sessionID string, cols, rows int) error {
 }
 
 func (a *App) CloseLocalTerminal(sessionID string) error {
+	a.streamHub.CloseSession(sessionID)
 	a.metricsCol.Forget(sessionID)
 	return a.localPTY.Close(sessionID)
 }
@@ -199,9 +300,10 @@ func (a *App) ConnectSSH(sessionID, hostID string, cols, rows int) error {
 		rows,
 		a.sshConnectOpts(settings),
 		func(id string, data []byte) {
-			runtime.EventsEmit(a.ctx, "terminal:data:"+id, base64.StdEncoding.EncodeToString(data))
+			a.streamHub.Push(id, data)
 		},
 		func(id string, errMsg string) {
+			a.streamHub.CloseSession(id)
 			runtime.EventsEmit(a.ctx, "terminal:exit:"+id, errMsg)
 		},
 	)
@@ -220,37 +322,89 @@ func (a *App) ResizeSSH(sessionID string, cols, rows int) error {
 }
 
 func (a *App) CloseSSH(sessionID string) error {
+	a.streamHub.CloseSession(sessionID)
 	a.metricsCol.Forget(sessionID)
 	_ = a.sftpMgr.Close(sessionID)
 	return a.sshMgr.Close(sessionID)
 }
 
-// --- Server & Local Metrics ---
+// --- Server & Local Metrics (with Host Deduplication Cache + RTT Measurement) ---
 
 func (a *App) GetSSHMetrics(sessionID string) (model.ServerMetrics, error) {
-	cmd := a.metricsCol.RemoteProbeCommand(sessionID)
-	out, err := a.sshMgr.RunCommand(sessionID, cmd)
-	if err != nil && strings.TrimSpace(out) == "" {
-		return model.ServerMetrics{}, err
+	cacheKey := a.sshMgr.GetSessionHostID(sessionID)
+	if cacheKey == "" {
+		cacheKey = sessionID
 	}
-	return a.metricsCol.Parse(sessionID, out)
+
+	a.metricsMu.Lock()
+	if cached, ok := a.metricsCache[cacheKey]; ok && time.Since(cached.fetchedAt) < 2200*time.Millisecond {
+		a.metricsMu.Unlock()
+		return cached.data, nil
+	}
+	a.metricsMu.Unlock()
+
+	var rttMs int64
+	var rttWG sync.WaitGroup
+	rttWG.Add(1)
+	go func() {
+		defer rttWG.Done()
+		if ms, err := a.sshMgr.MeasureRTT(sessionID); err == nil {
+			rttMs = ms
+		}
+	}()
+
+	cmd := a.metricsCol.RemoteProbeCommand(cacheKey)
+	out, err := a.sshMgr.RunCommand(sessionID, cmd)
+	rttWG.Wait()
+
+	if err != nil && strings.TrimSpace(out) == "" {
+		return model.ServerMetrics{LatencyMs: rttMs}, err
+	}
+	parsed, perr := a.metricsCol.Parse(cacheKey, out)
+	if perr != nil {
+		return model.ServerMetrics{LatencyMs: rttMs}, perr
+	}
+	parsed.LatencyMs = rttMs
+
+	a.metricsMu.Lock()
+	a.metricsCache[cacheKey] = cachedMetrics{data: parsed, fetchedAt: time.Now()}
+	a.metricsMu.Unlock()
+	return parsed, nil
 }
 
 func (a *App) GetLocalMetrics(sessionID string) (model.ServerMetrics, error) {
+	const cacheKey = "__local__"
+	a.metricsMu.Lock()
+	if cached, ok := a.metricsCache[cacheKey]; ok && time.Since(cached.fetchedAt) < 2200*time.Millisecond {
+		a.metricsMu.Unlock()
+		return cached.data, nil
+	}
+	a.metricsMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancel()
+
+	var out []byte
+	var err error
 	if goruntime.GOOS == "windows" {
 		script := a.metricsCol.WindowsLocalProbeScript()
-		out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
-		if err != nil && len(out) == 0 {
-			return model.ServerMetrics{}, err
-		}
-		return a.metricsCol.Parse(sessionID, string(out))
+		out, err = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	} else {
+		cmdStr := a.metricsCol.RemoteProbeCommand(cacheKey)
+		out, err = exec.CommandContext(ctx, "/bin/sh", "-c", cmdStr).Output()
 	}
-	cmdStr := a.metricsCol.RemoteProbeCommand(sessionID)
-	out, err := exec.Command("/bin/sh", "-c", cmdStr).Output()
 	if err != nil && len(out) == 0 {
 		return model.ServerMetrics{}, err
 	}
-	return a.metricsCol.Parse(sessionID, string(out))
+	parsed, perr := a.metricsCol.Parse(cacheKey, string(out))
+	if perr != nil {
+		return model.ServerMetrics{}, perr
+	}
+
+	a.metricsMu.Lock()
+	a.metricsCache[cacheKey] = cachedMetrics{data: parsed, fetchedAt: time.Now()}
+	a.metricsMu.Unlock()
+	return parsed, nil
 }
 
 // --- SFTP ---
@@ -301,7 +455,19 @@ func (a *App) SFTPRename(sessionID, oldPath, newPath string) error {
 }
 
 func (a *App) SFTPDelete(sessionID, remotePath string) error {
-	return a.sftpMgr.Delete(sessionID, remotePath)
+	ctx, finish, err := a.sftpMgr.BeginTransfer(sessionID)
+	if err != nil {
+		return err
+	}
+	defer finish()
+
+	_, err = a.sftpMgr.DeleteWithProgress(ctx, sessionID, remotePath, func(p model.TransferProgress) {
+		runtime.EventsEmit(a.ctx, "sftp:progress", p)
+	})
+	if errors.Is(err, sftpclient.ErrTransferCancelled) {
+		return nil
+	}
+	return err
 }
 
 func (a *App) SFTPCancelTransfer(sessionID string) bool {
